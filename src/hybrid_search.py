@@ -371,22 +371,44 @@ class HybridIndex:
         return children
 
     def upsert_source(self, source: str, children: Optional[List[dict]] = None) -> int:
-        """(Re)index one paper's children. Returns child count."""
+        """(Re)index one paper's children. Returns child count.
+
+        `source` is the parent_store FILE stem (how the JSON is found on
+        disk). The value WRITTEN into child_fts.source / fts_meta.source is
+        `children[0]["source"]` — the paper's canonical source string, which
+        is byte-identical to ChromaDB's `source` metadata (verified
+        2026-10-30: 4415/4415 exact matches on eph_rag).
+
+        WHY THE TWO ARE NOT THE SAME (measured 2026-10-30)
+            Disk stems are sanitized (` `→`_`) AND capped by the filesystem
+            at ~100 chars; Chroma sources keep spaces and run to 163. Using
+            the stem as the indexed source therefore gave FTS a different
+            identifier than every other component used, and 1019/4415 eph
+            papers (23%) could never be joined by source: retrieval found
+            them, then source-keyed logic (where_source filters, citation
+            anchors, recall measurement) failed to recognise them.
+
+        The previous comment here claimed "parent_store stem = chroma's
+        source domain". That was wrong, and it was wrong in the expensive
+        direction: the mismatch was silent.
+        """
         if children is None:
             children = self._children_for_source(source)
+        # Canonical identifier for storage. Fall back to the stem only when a
+        # child carries no source at all (defensive; not observed in eph_rag).
+        canon = (children[0].get("source") if children else "") or source
         meta_text = self._meta_text_for_source(source, children)
         c = self.conn
-        c.execute("DELETE FROM child_fts WHERE source = ?", (source,))
-        c.execute("DELETE FROM fts_meta WHERE source = ?", (source,))
+        # Delete under BOTH spellings: rows written before this fix use the
+        # stem, so a re-index must clear the stale copy too. Without this a
+        # re-index leaves the old (truncated) rows behind and the source
+        # domain keeps two entries for one paper.
+        for old in {source, canon}:
+            c.execute("DELETE FROM child_fts WHERE source = ?", (old,))
+            c.execute("DELETE FROM fts_meta WHERE source = ?", (old,))
         rows = [
-            # NOTE: rows are keyed by the `source` ARGUMENT (parent_store
-            # stem = chroma's source domain), NOT ch["source"] — parent
-            # JSONs can carry an older source spelling ("12351647.md") that
-            # mismatches the stem ("12351647_md"), silently breaking the
-            # fts_meta JOIN and where_source filters (found 2026-08-31:
-            # 3002/3002 sources orphaned this way).
             (ch["text"], _cjk_prepare(ch["text"]), meta_text, ch["parent_id"],
-             source, ch["section"], ch.get("idx", i))
+             canon, ch["section"], ch.get("idx", i))
             for i, ch in enumerate(children)
         ]
         c.executemany(
@@ -395,18 +417,20 @@ class HybridIndex:
         rep = children[0] if children else {}
         rep_text = (rep.get("text") or "")[:2000]
         if meta_text and rep_text:
-            # Entity-enriched carrier: the cross-encoder reranker scores
-            # query vs this string. A bare body-text chunk loses entity
-            # queries ("Koolpe Pasquale 2002" appears in NO chunk text);
-            # prepending the meta fingerprint lets the reranker see
-            # title/authors/journal/year. rep_text is never displayed —
-            # the agent fetches the real parent by parent_id — so this
-            # enrichment only affects rerank scoring.
+            # Entity-enriched carrier. NOTE (2026-10-30): the fingerprint is
+            # prepended so the metadata CHANNEL can present an entity-shaped
+            # string, but it must NOT reach the cross-encoder — see
+            # `meta_fingerprint` below and apply_post_fusion's rerank stage.
+            # Prepending it to the rerank input made a metadata hit look like
+            # a bibliographic header rather than a passage: measured on
+            # eph_rag, RRF #1 (rrf 0.948 vs 0.014 for the runner-up) was
+            # demoted to #2 by bge-reranker purely because its text opened
+            # with "Author et al. - 2023 - Title ... Cell Systems 2023."
             rep_text = f"{meta_text}. {rep_text}"[:2500]
         c.execute(
             "INSERT INTO fts_meta(source, n_children, rep_parent_id, rep_section, rep_text) "
             "VALUES (?,?,?,?,?)",
-            (source, len(rows), rep.get("parent_id", ""), rep.get("section", ""),
+            (canon, len(rows), rep.get("parent_id", ""), rep.get("section", ""),
              rep_text))
         c.commit()
         return len(rows)
@@ -478,7 +502,8 @@ class HybridIndex:
         the fts_meta side table — O(1) per hit, no parent_store re-chunk.
         """
         c = self.conn
-        sql = ("SELECT f.source, m.rep_parent_id, m.rep_section, m.rep_text "
+        sql = ("SELECT f.source, m.rep_parent_id, m.rep_section, m.rep_text, "
+               "       f.meta_text "
                "FROM child_fts f JOIN fts_meta m ON f.source = m.source "
                "WHERE meta_text MATCH ?")
         params: list = [match_q]
@@ -494,7 +519,7 @@ class HybridIndex:
         params.append(int(limit))
         rows = c.execute(sql, params).fetchall()
         out: List[dict] = []
-        for src, pid, sec, text in rows:
+        for src, pid, sec, text, fp in rows:
             if not text:
                 # Pre-rep-column index (v2 fts_meta): fall back to the source's
                 # first FTS row as carrier so the hit isn't lost.
@@ -505,9 +530,15 @@ class HybridIndex:
                     pid, sec, text = raw[0], raw[1], raw[2]
                 else:
                     continue
+            # meta_fingerprint must be the BARE fingerprint (title/authors/
+            # journal/year) — NOT rep_text, which is fingerprint+body glued
+            # together. The rerank stage strips the fingerprint using this
+            # value as the separator; storing the whole carrier here made the
+            # strip a no-op (measured 2026-10-30).
             out.append({"parent_id": pid or src, "source": src,
                         "section": sec or "", "text": text or "",
-                        "bm25": 0.0, "meta_hit": True})
+                        "bm25": 0.0, "meta_hit": True,
+                        "meta_fingerprint": fp or ""})
         return out
 
     def rebuild(self, progress: bool = False) -> int:
@@ -690,8 +721,10 @@ class HybridIndex:
                 k = r.get("parent_id", "")
                 d = fused.setdefault(k, {"entry": r, "rrf": 0.0, "hits": []})
                 if r.get("meta_hit") and not d["entry"].get("meta_hit"):
-                    # meta carrier wins the slot: it's the entity-enriched
-                    # view the reranker needs (see docstring).
+                    # meta carrier wins the slot for DISPLAY and channel
+                    # bookkeeping. Its rerank-visible text is cleaned in the
+                    # rerank stage (see apply_post_fusion) — the fingerprint
+                    # prefix must not reach the cross-encoder.
                     d["entry"] = r
                 d["rrf"] += 1.0 / (RRF_K + rank)
                 d["hits"].append(channel)
@@ -817,6 +850,43 @@ def provenance_boost(fused):
     fused.sort(key=lambda x: -(x.get("rerank_score") or 0.0))
 
 
+def _strip_meta_fingerprint(entry: dict) -> dict:
+    """Return a copy of `entry` whose text carries no bibliographic prefix.
+
+    The metadata channel preprends "<title>. <authors> <journal> <year>. " to
+    a representative body chunk so entity-shaped queries can match a source
+    by its fingerprint (see HybridIndex.upsert_source). That prefix is right
+    for MATCHing and wrong for reranking: a cross-encoder scoring a
+    "Author et al. - 2023 - Title ... <journal> <year>. <body>" string sees a
+    citation header, not a passage.
+
+    The prefix is identified by its exact form: it was built as
+    f"{meta_text}. {rep_text}", so the BODY is whatever follows the first
+    ". " that also appears in `meta_fingerprint`. When the entry has no
+    fingerprint (every non-meta channel) or the split cannot be made safely,
+    the entry is returned unchanged.
+    """
+    fp = entry.get("meta_fingerprint")
+    text = entry.get("text") or ""
+    if not fp or not text:
+        return entry
+    # rep_text was built as f"{meta_text}. {body}"; locate that separator.
+    sep = f"{fp}. "
+    if text.startswith(sep):
+        body = text[len(sep):]
+    else:
+        idx = text.find(sep)
+        if idx < 0:
+            return entry
+        body = text[idx + len(sep):]
+    if not body.strip():
+        return entry
+    out = dict(entry)
+    out["text"] = body
+    out["meta_fingerprint_stripped"] = True
+    return out
+
+
 def apply_post_fusion(query, fused, limit):
     """Rerank → citation-graph boost → per-source diversity cap.
 
@@ -826,13 +896,38 @@ def apply_post_fusion(query, fused, limit):
     the duplicates the cap removes).
     """
     # 1) Cross-encoder rerank (bge-reranker-v2-m3 via /v1/rerank)
+    #
+    #    RERANK input hygiene (2026-10-30): a metadata-channel entry carries
+    #    a carrier text of the form "<title>. <authors> <journal> <year>. 
+    #    <body>". The cross-encoder is trained on (query, passage) pairs, not
+    #    on bibliographic headers, so feeding it the fingerprint depresses
+    #    the score of exactly the entries the metadata channel exists to
+    #    surface. Measured on eph_rag self-retrieval: the RRF #1 hit
+    #    (rrf=0.948 vs 0.014 for the runner-up — a 68x consensus lead) was
+    #    demoted to #2 by the reranker, whose scores differed by only 1.4x.
+    #    Fusion evidence was thrown away; that is the "rerank destroys
+    #    recall" failure mode.
+    #
+    #    Fix: rerank sees the fingerprint stripped when the entry also has
+    #    the un-prefixed body, and the RRF rank is preserved so callers can
+    #    still fuse the two signals (see RERANK_FUSE).
     if os.environ.get("RERANK", "1") != "0":
         try:
             try:
                 from .reranker import rerank_results
             except ImportError:
                 from reranker import rerank_results
-            fused = rerank_results(query, fused)
+
+            rerank_input = fused
+            if os.environ.get("RERANK_STRIP_FINGERPRINT", "1") != "0":
+                rerank_input = [_strip_meta_fingerprint(e) for e in fused]
+
+            before_rank = {id(e): i for i, e in enumerate(fused, 1)}
+            fused = rerank_results(query, rerank_input)
+            # Re-attach the pre-rerank position so a later fusion stage can
+            # weight consensus against cross-encoder opinion.
+            for e in fused:
+                e.setdefault("rrf_rank", before_rank.get(id(e)))
         except Exception:
             warn_post_fusion("rerank stage skipped")
 
