@@ -334,11 +334,25 @@ class HybridIndex:
 
     # -- population ----------------------------------------------------------
 
-    def _children_for_source(self, source: str) -> List[dict]:
-        """Re-chunk one source's parents into children (same logic as build)."""
+    @staticmethod
+    def _resolve_store_path(source: str) -> Optional[str]:
+        """Find the parent_store JSON for `source`. Shared by
+        _children_for_source AND _meta_text_for_source.
+
+        WHY SHARED (2026-11-01): the two paths used to resolve independently —
+        children had a 3-level ladder (exact stem → sanitize[:100] → prefix
+        match), meta only 2 levels. A long stem (89 chars + '_md' suffix,
+        e.g. Cranley_et_al_2026_Dynamics_of_human_cardiogenesis_and_its_disruption_in_trisomy_21_md)
+        failed the meta lookup while the children lookup succeeded via
+        prefix match — the paper indexed fine but its meta_text silently fell
+        to the front-matter scrape and produced a garbage fingerprint
+        ('of human cardiogenesis ... 21 Dynamics 2026': first word lost,
+        authors gone). One resolver, used by both, makes the split state
+        impossible.
+        """
         cfg = get_config()
         store = cfg["parent_store_dir"]
-        # 0. Exact stem: rebuild() passes the parent filename stem verbatim.
+        # 0. Exact stem: callers pass the parent filename stem verbatim.
         #    Stems legally contain unicode (‐ U+2010, curly quotes, é, 等 …)
         #    that sanitize() below would rewrite to '_', so try the literal
         #    file first — this is the only correct lookup for stem callers.
@@ -351,16 +365,24 @@ class HybridIndex:
             # Long-titled papers: sanitize()[:100] truncates the stem, so the
             # exact filename doesn't exist. Fall back to prefix match — the
             # truncated safe name is still a unique prefix of the real file.
-            assert safe is not None  # only reachable when sanitize path ran
+            if safe is None:
+                return None
             cands = [f for f in os.listdir(store)
                      if f.startswith(safe[:80]) and f.endswith(".json")]
             if len(cands) == 1:
                 path = os.path.join(store, cands[0])
-            elif len(cands) > 1:
+            elif cands:
                 # prefer the shortest (closest to the truncated name)
                 path = os.path.join(store, min(cands, key=len))
             else:
-                return []
+                return None
+        return path
+
+    def _children_for_source(self, source: str) -> List[dict]:
+        """Re-chunk one source's parents into children (same logic as build)."""
+        path = self._resolve_store_path(source)
+        if path is None:
+            return []
         with open(path, encoding="utf-8") as f:
             parents = json.load(f)
         children: List[dict] = []
@@ -457,12 +479,8 @@ class HybridIndex:
         meta: Dict[str, str] = {}
         # Path 1: parent_store JSON meta dict (authoritative).
         try:
-            cfg = get_config()
-            path = os.path.join(cfg["parent_store_dir"], f"{source}.json")
-            if not os.path.exists(path):
-                safe = re.sub(r"[^\w\-]", "_", source)[:100]
-                path = os.path.join(cfg["parent_store_dir"], f"{safe}.json")
-            if os.path.exists(path):
+            path = HybridIndex._resolve_store_path(source)
+            if path:
                 with open(path, encoding="utf-8") as f:
                     parents = json.load(f)
                 if parents:
