@@ -139,11 +139,16 @@ Zotero probe):
 /usr/bin/python3.10 -B scripts/doctor.py --strict       # show findings demoted as known noise
 /usr/bin/python3.10 -B scripts/doctor.py --skip-network # fully offline
 /usr/bin/python3.10 -B scripts/doctor.py --doi-report /path/to/doi_issues.md
+/usr/bin/python3.10 -B scripts/doctor.py --dup-report /path/to/dup_papers.md
 /usr/bin/python3.10 -B scripts/doctor.py --kb <name>_rag   # check a non-default library
 ```
 
 Checks: chroma↔FTS generation drift, parent_store completeness, citation-graph
-endpoint closure, DOI quality, retracted-paper scan (Retraction Watch snapshot
+endpoint closure, DOI quality, duplicate papers (same paper under multiple
+source names — PMID/PMCID/DOI/exact-title unions; shared-id-different-title and
+implausible-year-gap pairs are reported as collisions and never merged, so
+distinct papers with polluted meta are never offered for pruning), retracted-
+paper scan (Retraction Watch snapshot
 in `data/retraction_watch.csv`; first run reports INFO with the `--update`
 remedy), SQLite integrity, config sanity. Statuses
 are OK / INFO / WARN / FAIL; every WARN/FAIL ships a copy-pasteable remedy. The

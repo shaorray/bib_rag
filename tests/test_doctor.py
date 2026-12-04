@@ -82,6 +82,7 @@ def test_doctor_offline_all_checks():
                lambda: doctor.check_index_drift(cfg),
                lambda: doctor.check_reference_graph(cfg),
                lambda: doctor.check_doi_quality(cfg),
+               lambda: doctor.check_duplicate_papers(cfg),
                lambda: doctor.check_disk(cfg)):
         results.extend(fn())
     names = {r.name for r in results}
@@ -89,9 +90,13 @@ def test_doctor_offline_all_checks():
     assert "fts_coverage" in names
     assert "reference_graph" in names
     assert "doi_quality" in names
+    assert "duplicate_papers" in names
     # no FAILs on the healthy fixture
     fails = [r for r in results if r.status == doctor.FAIL]
     assert not fails, [(r.name, r.message) for r in fails]
+    # the tiny fixture has no duplicated papers
+    dup = next(r for r in results if r.name == "duplicate_papers")
+    assert dup.status == doctor.OK, dup
     # doi_quality should flag the junk 10.1016/ DOI
     doi = next(r for r in results if r.name == "doi_quality")
     assert "junk" in doi.message
@@ -194,10 +199,76 @@ def test_meta_year_plausibility():
     print("  ✓ year plausibility window 1900..now+1 (2030/2050 rejected)")
 
 
+def test_check_duplicate_papers():
+    """C5c: same paper under several source names is found and grouped;
+    shared-DOI with different titles is a CONFLICT, never merged."""
+    tmp = tempfile.mkdtemp(prefix="bib_rag_doctor4_")
+    os.environ["BIB_RAG_ROOT"] = tmp
+    os.environ.pop("BIB_RAG_KB_NAME", None)
+    import importlib
+    import kb_config
+    importlib.reload(kb_config)
+    importlib.reload(doctor)
+    ps = os.path.join(tmp, "parent_store")
+    os.makedirs(ps, exist_ok=True)
+    T1 = "EphB4 forward signaling controls vascular morphogenesis in the embryo"
+
+    def w(fname, source, meta):
+        with open(os.path.join(ps, fname), "w") as f:
+            json.dump([{"source": source, "meta": meta}], f)
+
+    # one paper, three source names: PMID-linked pair + a title-only copy
+    w("111_md.json", "111.md",
+      {"title": T1, "year": "2011", "doi": "10.1234/abc", "pmid": "111"})
+    w("janes_md.json", "Janes et al. - 2011 - EphB4 signaling.md",
+      {"title": T1, "year": "2011", "doi": "10.1234/abc", "pmid": "111"})
+    w("copy3_md.json", "copy3.md", {"title": T1, "year": "2011"})
+    # DOI pollution: shared DOI, clearly different titles → NOT one paper
+    w("bad_x_md.json", "bad_x.md",
+      {"title": "An unrelated paper about ephrin reverse signaling entirely",
+       "year": "2015", "doi": "10.5555/zz"})
+    w("bad_y_md.json", "bad_y.md",
+      {"title": "Second unrelated paper on cadherin adhesion and migration",
+       "year": "2016", "doi": "10.5555/zz"})
+    # backfill collision: same title, implausible year gap → NOT one paper
+    T2 = "Comprehensive review of ephrin signaling in vascular development"
+    w("old_rev_md.json", "old_rev.md", {"title": T2, "year": "2010"})
+    w("new_rev_md.json", "new_rev.md", {"title": T2, "year": "2026"})
+    # control: unique paper
+    w("solo_md.json", "solo.md",
+      {"title": "A completely distinct single paper about zebrafish development",
+       "year": "2020"})
+
+    cfg = doctor.get_config()
+    rep_path = os.path.join(tmp, "dup_report.md")
+    res = doctor.check_duplicate_papers(cfg, dup_report_path=rep_path)
+    by = {r.name: r for r in res}
+    assert by["duplicate_papers"].status == doctor.WARN, by
+    assert "1 duplicate-paper group(s) covering 3 sources" in \
+        by["duplicate_papers"].message, by["duplicate_papers"].message
+    assert "doi+pmid+title" in by["duplicate_papers"].details[0], \
+        by["duplicate_papers"].details
+    assert by["dup_id_conflict"].status == doctor.WARN, by
+    assert "different titles" in by["dup_id_conflict"].message
+    assert by["dup_meta_collision"].status == doctor.WARN, by
+    assert "1 shared-key pair(s) with implausible year gaps" in \
+        by["dup_meta_collision"].message, by["dup_meta_collision"].message
+    assert "old_rev.md" in by["dup_meta_collision"].details[0]
+    assert not [r for r in res if r.status == doctor.FAIL]
+    rep = open(rep_path, encoding="utf-8").read()
+    assert "Janes et al. - 2011 - EphB4 signaling.md" in rep
+    assert "10.5555/zz" in rep          # conflicts land in the report too
+    assert "Metadata collisions (1)" in rep
+    assert "do **not** prune" in rep    # collision warning is explicit
+    print("  ✓ duplicate_papers: pmid+doi+title union of 3 copies found, "
+          "DOI conflict and year-gap collision NOT merged, report written")
+
+
 if __name__ == "__main__":
     test_doctor_offline_all_checks()
     test_doctor_detects_corruption()
     test_checkresult_demotion()
     test_check_meta_quality_fullwidth_repair()
     test_meta_year_plausibility()
-    print("\n5/5 doctor tests passed")
+    test_check_duplicate_papers()
+    print("\n6/6 doctor tests passed")

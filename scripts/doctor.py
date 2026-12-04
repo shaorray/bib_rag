@@ -23,6 +23,13 @@ Checks (all zero-LLM, mostly offline):
     C5  DOI quality        — junk/truncated DOIs, duplicate-DOI groups
                              (CONFLICT vs same-paper via title similarity);
                              --doi-report writes the full human-review list
+    C5c duplicate papers   — same paper under multiple source names (PMID/
+                             PMCID/DOI/exact-title union-find, id links
+                             title-corroborated); pairs that are NOT the
+                             same paper — shared id with different titles,
+                             or shared key with an implausible year gap —
+                             are reported as collisions, never merged;
+                             --dup-report writes the full review list
     C6  disk space         — data dirs free space
   P1 network (cached 60s, rate-limit friendly):
     C7  Zotero local API   — probe with Allowed-Request header; item count
@@ -37,6 +44,7 @@ Usage:
     python3 scripts/doctor.py --strict        # don't suppress known-noise INFO
     python3 scripts/doctor.py --skip-network  # fully offline run
     python3 scripts/doctor.py --doi-report    # also write DOI issue list
+    python3 scripts/doctor.py --dup-report    # also write duplicate-paper list
 Exit code: number of FAILs (0 = healthy), WARN/INFO don't fail.
 """
 from __future__ import annotations
@@ -345,6 +353,273 @@ def check_reference_graph(cfg: dict) -> List[CheckResult]:
 # C5 — DOI quality (uses src/identifiers)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# C5a — Crossref-backed DOI repair (network, opt-in)
+# ---------------------------------------------------------------------------
+
+CROSSREF_TITLE_ACCEPT = 0.8      # candidate title must match at least this
+CROSSREF_TITLE_REPORT = 0.6      # below-accept band: report, never repair
+
+
+def _doi_clients():
+    """Lazy Crossref client borrowed from meta_audit (same polite pool)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(here, "metadata"))
+    from meta_audit import CrossrefClient, DEFAULT_CROSSREF_MAILTO  # noqa
+    return CrossrefClient(mailto=DEFAULT_CROSSREF_MAILTO)
+
+
+def _title_sim_fn():
+    try:
+        from zotero_match import title_similarity
+    except ImportError:
+        from src.zotero_match import title_similarity
+    return title_similarity
+
+
+def _source_meta(cfg: dict, source: str) -> dict:
+    """Read the first parent's meta for a source ({} when unreadable)."""
+    path = os.path.join(cfg["parent_store_dir"], _sanitize(source) + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            chunks = json.load(f)
+        return (chunks[0].get("meta") or {}) if chunks else {}
+    except Exception:
+        return {}
+
+
+def _cache_load(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _cache_save(path: str, obj) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def check_doi_crossref(cfg: dict, repair: bool = False, dry_run: bool = False,
+                       limit: int = 0) -> List[CheckResult]:
+    """Verify duplicate-DOI groups against Crossref and (optionally) repair.
+
+    Duplicate-DOI groups are the symptom of DOI pollution: two unrelated
+    papers sharing one DOI means at least one of them is wrong. For every
+    member of every duplicate group we ask Crossref two questions:
+
+      1. Does the CLAIMED DOI actually belong to this paper?
+         (`verify_doi` -> compare the registrant's title to our title.)
+      2. What DOI does Crossref return for OUR title?
+         (`search` -> best hit gated by title similarity.)
+
+    A member is repaired only when both answers agree on one unclaimed
+    candidate DOI and the title similarity clears CROSSREF_TITLE_ACCEPT.
+    Anything weaker is reported for human review, never written.
+
+    repair=False  -> read-only audit of parent_store (no network, no writes)
+    dry_run=True  -> Crossref audit + review files, but no parent rewrites
+    repair=True   -> rewrites meta.doi in parent_store (atomic, logged)
+
+    Offline (Crossref silent) the check degrades to WARN with
+    unverified_offline=True — it never reports a clean bill of health.
+    """
+    try:
+        from identifiers import normalize_doi
+    except ImportError:
+        from src.identifiers import normalize_doi  # type: ignore
+
+    out: List[CheckResult] = []
+    store = cfg["parent_store_dir"]
+
+    # --- collect duplicate DOI groups from parent_store (offline) ----------
+    from collections import defaultdict
+    by_doi: Dict[str, List[str]] = defaultdict(list)
+    for fname in sorted(f for f in os.listdir(store) if f.endswith(".json")):
+        try:
+            with open(os.path.join(store, fname), encoding="utf-8") as f:
+                chunks = json.load(f)
+        except Exception:
+            continue
+        if not (isinstance(chunks, list) and chunks):
+            continue
+        m = chunks[0].get("meta") or {}
+        src = m.get("source") or fname[:-5]
+        nd = normalize_doi(m.get("doi", "") or "")
+        if nd:
+            by_doi[nd].append(src)
+    groups = {d: sorted(ss) for d, ss in by_doi.items() if len(ss) > 1}
+    if not groups:
+        return [CheckResult("doi_crossref", OK,
+                            "no duplicate-DOI groups — nothing to verify")]
+
+    # Read-only mode: report the scope, leave the network work to dry-run.
+    if not repair and not dry_run:
+        n = sum(len(v) for v in groups.values())
+        return [CheckResult(
+            "doi_crossref", WARN,
+            f"{len(groups)} duplicate-DOI group(s) covering {n} papers "
+            f"— ownership NOT yet verified against Crossref",
+            remedy="doctor --crossref-repair --dry-run  (audit, writes nothing) "
+                   "then doctor --crossref-repair  (apply)")]
+
+    # --- network phase ----------------------------------------------------
+    try:
+        client = _doi_clients()
+        sim_of = _title_sim_fn()
+    except Exception as e:
+        return [CheckResult("doi_crossref", INFO,
+                            f"Crossref client unavailable — skipped ({e})")]
+
+    cache_path = os.path.join(cfg["data_dir"], "doctor_doi_repair_cache.json")
+    cache = _cache_load(cache_path)
+    if not isinstance(cache, dict):
+        cache = {}
+    claimed = sorted(groups)
+    uncached = [d for d in claimed if d not in cache]
+    if uncached:
+        client.prefetch_doi_cache(uncached)
+
+    if client.calls and client.errors >= client.calls:
+        return [CheckResult(
+            "doi_crossref", WARN,
+            "Crossref unreachable — DOI ownership UNVERIFIED (offline)",
+            remedy="rerun when online; nothing was written",
+            details=[f"unverified_offline=True ({client.errors}/{client.calls} failed)"])]
+
+    verdicts = []   # one dict per (group, member)
+    repaired = []
+    review = []
+    processed = 0
+
+    for doi, sources in sorted(groups.items()):
+        if limit and processed >= limit:
+            break
+        processed += 1
+        taken = {doi}
+        for src in sources:
+            meta = _source_meta(cfg, src)
+            title = (meta.get("title") or "").strip()
+            year = str(meta.get("year") or "").strip()
+            authors = (meta.get("authors") or "").strip()
+            last = authors.split(";")[0].split(",")[0].strip()
+            rec = {"source": src, "claimed_doi": doi, "title": title[:90],
+                   "year": year}
+
+            # Q1 — does the claimed DOI describe THIS paper?
+            owner = cache.get(doi)
+            if owner is None and doi not in cache:
+                owner = client.verify_doi(doi)
+                cache[doi] = owner
+            q1 = sim_of(title, (owner or {}).get("title", "")) if owner else 0.0
+            rec["claimed_title_sim"] = round(q1, 3)
+
+            if q1 >= CROSSREF_TITLE_ACCEPT:
+                rec["verdict"] = "OK"
+                verdicts.append(rec)
+                continue
+
+            # Q2 — what DOI does Crossref give for OUR title?
+            cand, best = None, 0.0
+            for hit in (client.search(title, author_lastname=last, year=year)
+                        if title else []):
+                s = sim_of(title, hit.get("title", ""))
+                if s > best:
+                    cand, best = hit, s
+            rec["candidate_doi"] = (cand or {}).get("doi", "")
+            rec["candidate_title"] = (cand or {}).get("title", "")[:90]
+            rec["candidate_sim"] = round(best, 3)
+
+            if best >= CROSSREF_TITLE_ACCEPT and cand:
+                ndc = normalize_doi(cand["doi"])
+                if ndc in taken and ndc != doi:
+                    rec["verdict"] = "CONFLICT_COLLISION"
+                elif ndc and ndc != doi:
+                    rec["verdict"] = "MISMATCH"
+                    taken.add(ndc)
+                else:
+                    rec["verdict"] = "OK"
+            elif best >= CROSSREF_TITLE_REPORT:
+                rec["verdict"] = "WEAK_MATCH"
+            else:
+                rec["verdict"] = "NO_CANDIDATE"
+            verdicts.append(rec)
+            if rec["verdict"] in ("MISMATCH", "WEAK_MATCH",
+                                  "CONFLICT_COLLISION"):
+                review.append(rec)
+
+    # --- write phase (only on explicit repair) -----------------------------
+    if repair and not dry_run:
+        log_path = os.path.join(cfg["data_dir"], "crossref_doi_repair_log.json")
+        log = _cache_load(log_path)
+        if not isinstance(log, list):
+            log = []
+        done = {e.get("source") for e in log if isinstance(e, dict)}
+        for rec in verdicts:
+            if rec["verdict"] != "MISMATCH" or rec["source"] in done:
+                continue
+            path = os.path.join(cfg["parent_store_dir"],
+                                _sanitize(rec["source"]) + ".json")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    chunks = json.load(f)
+                new_doi = normalize_doi(rec["candidate_doi"])
+                old_doi = (chunks[0].get("meta") or {}).get("doi", "")
+                _rewrite_parent_meta(path, chunks, {"doi": new_doi})
+                log.append({"ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "source": rec["source"],
+                            "old_doi": old_doi, "new_doi": new_doi,
+                            "local_title": rec["title"],
+                            "crossref_title": rec["candidate_title"],
+                            "similarity": rec["candidate_sim"]})
+                repaired.append(rec)
+            except Exception as e:      # one bad file never aborts the sweep
+                review.append({**rec, "verdict": f"WRITE_FAILED: {e}"})
+        if repaired:
+            _cache_save(log_path, log)
+
+    _cache_save(cache_path, {k: v for k, v in cache.items() if k in claimed})
+    _cache_save(os.path.join(cfg["data_dir"], "crossref_doi_review.json"),
+                {"generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                 "groups": len(groups), "verdicts": verdicts})
+
+    # --- report -----------------------------------------------------------
+    counts = defaultdict(int)
+    for r in verdicts:
+        counts[r["verdict"]] += 1
+    msg = (f"{len(groups)} duplicate-DOI group(s), {len(verdicts)} papers "
+           f"verified against Crossref"
+           + (f" — {len(repaired)} repaired" if repaired else "")
+           + (f"; {len(review)} need review" if review else ""))
+    status = WARN if review else OK
+    remedy = ""
+    if review and not repair:
+        remedy = "rerun with --crossref-repair to apply the MISMATCH fixes"
+    elif review:
+        remedy = "see data/crossref_doi_review.json for the remaining cases"
+    out.append(CheckResult(
+        "doi_crossref", status, msg, remedy=remedy,
+        details=[f"{k}: {v}" for k, v in sorted(counts.items())]
+        + [f"{r['verdict']}: {r['source'][:50]} — {r['claimed_doi']} -> "
+           f"{r.get('candidate_doi') or '(none)'} "
+           f"(sim {r.get('candidate_sim', 0)})"
+           for r in review[:4]]))
+    if repaired:
+        out.append(CheckResult(
+            "doi_crossref_repair", OK,
+            f"{len(repaired)} meta.doi corrected in parent_store "
+            f"(log: data/crossref_doi_repair_log.json)",
+            details=[f"{r['source'][:50]}: {r['claimed_doi']} -> "
+                     f"{r['candidate_doi']}" for r in repaired[:5]]))
+    elif repair and not review:
+        out.append(CheckResult("doi_crossref_repair", OK, "nothing to repair"))
+    return out
+
+
 def check_doi_quality(cfg: dict, doi_report_path: Optional[str] = None,
                       strict: bool = False) -> List[CheckResult]:
     try:
@@ -450,6 +725,267 @@ def _write_doi_report(cfg: dict, out_path: str, junk: List[tuple],
 
 
 # ---------------------------------------------------------------------------
+# C5c — duplicate papers (same paper under multiple source names)
+# ---------------------------------------------------------------------------
+
+# Title agreement required to corroborate an identifier link — the same
+# 0.6 threshold C5 uses to call a duplicate-DOI group "same-paper".
+DUP_TITLE_SIM = 0.6
+# Same paper with a year gap bigger than this is implausible (print/online
+# lag is ≤3). Measured on eph_rag (2026-12-04): a springerreference backfill
+# overwrote three distinct papers (1997/2012/2017) with one entry, and one
+# 2017 file carries a 2026 paper's title — those merge as "duplicates" only
+# if years are ignored, which would invite pruning DISTINCT papers.
+DUP_MAX_YEAR_GAP = 3
+
+
+def _dup_title_key(cleaned_title: str) -> str:
+    """Fold a C4b-cleaned title to an exact grouping key. '' when too short
+    to trust: short strings collide ('Editorial', 'Corrigendum', 'Preface')."""
+    t = re.sub(r"[^a-z0-9 ]+", " ", (cleaned_title or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if len(t) > 20 else ""
+
+
+@dataclass
+class _DupPaper:
+    source: str
+    title: str = ""          # cleaned, for display
+    year: str = ""
+    doi: str = ""            # canonical (identifiers.normalize_doi)
+    pmid: str = ""
+    pmcid: str = ""
+    tkey: str = ""           # _dup_title_key fold
+
+
+def _dup_scan(cfg: dict) -> List[_DupPaper]:
+    """One pass over parent_store. The first chunk's meta stands for the
+    whole file (no eph_rag file carries more than one distinct title/doi
+    across its chunks — measured 2026-12-04)."""
+    try:
+        from identifiers import normalize_doi, normalize_pmid, normalize_pmcid
+    except ImportError:
+        from src.identifiers import (  # type: ignore
+            normalize_doi, normalize_pmid, normalize_pmcid)
+    store = cfg["parent_store_dir"]
+    recs: List[_DupPaper] = []
+    for fname in sorted(f for f in os.listdir(store) if f.endswith(".json")):
+        try:
+            with open(os.path.join(store, fname), encoding="utf-8") as f:
+                chunks = json.load(f)
+        except Exception:
+            continue                      # broken files are C3's finding
+        if not (isinstance(chunks, list) and chunks
+                and isinstance(chunks[0], dict)):
+            continue
+        ch = chunks[0]
+        m = ch.get("meta") or {}
+        cleaned = _clean_title_inplace(m.get("title") or "")
+        recs.append(_DupPaper(
+            source=ch.get("source") or m.get("source") or fname[:-5],
+            title=cleaned[:90],
+            year=str(m.get("year") or "").strip(),
+            doi=normalize_doi(m.get("doi") or "") or "",
+            pmid=normalize_pmid(m.get("pmid") or "") or "",
+            pmcid=normalize_pmcid(m.get("pmcid") or "") or "",
+            tkey=_dup_title_key(cleaned)))
+    return recs
+
+
+def _dup_group_signals(group: List[_DupPaper]) -> List[str]:
+    """Which signals hold this group together ([] for purely transitive)."""
+    sig = set()
+    for kind, attr in (("doi", "doi"), ("pmid", "pmid"),
+                       ("pmcid", "pmcid"), ("title", "tkey")):
+        vals = [getattr(r, attr) for r in group if getattr(r, attr)]
+        if len(vals) != len(set(vals)):    # some value shared by 2+ members
+            sig.add(kind)
+    return sorted(sig)
+
+
+def check_duplicate_papers(cfg: dict,
+                           dup_report_path: Optional[str] = None
+                           ) -> List[CheckResult]:
+    """Same paper ingested under multiple source names.
+
+    Real case from the eph_rag audit: '22144690.md' and 'Janes et al. -
+    2011 - ….md' are one paper, twice. Duplicates silently inflate the
+    corpus, skew BM25/vector redundancy and poison retrieval evaluation,
+    which must score at paper level (docs/GUARD_HYBRID.md).
+
+    Signals, all zero-LLM from parent_store (the authoritative corpus —
+    retired copies in parent_store_disabled are out of scope): shared
+    canonical PMID, PMCID, DOI, or exact normalized title, merged by
+    union-find over all pairs per bucket. Two classes of pair are
+    reported and NEVER merged, because they are NOT one paper:
+      * dup_id_conflict  — shared identifier with clearly different titles
+        (metadata pollution; C5/C5a territory), and
+      * dup_meta_collision — shared key with an implausible year gap
+        (> DUP_MAX_YEAR_GAP), i.e. plausibly distinct papers whose meta
+        collided (measured on eph_rag: one springerreference backfill
+        entry overwrote three distinct 1997/2012/2017 papers; one 2017
+        file carries a 2026 paper's title).
+
+    A blocked fuzzy-title pass (year + first-token buckets, sim >= 0.85)
+    was measured on eph_rag (2026-12-04): zero groups beyond the four
+    exact signals — so fuzzy matching is deliberately absent and the
+    check stays linear-time.
+    """
+    try:
+        recs = _dup_scan(cfg)
+        sim_of = _title_sim_fn()
+    except ImportError as e:
+        return [CheckResult("duplicate_papers", INFO,
+                            f"identifiers/zotero_match unavailable — skipped ({e})")]
+    if len(recs) < 2:
+        return [CheckResult("duplicate_papers", INFO,
+                            f"only {len(recs)} parent(s) — nothing to compare")]
+
+    from collections import defaultdict
+    parent = list(range(len(recs)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def _fmt_pair(kind: str, val: str, a: int, b: int) -> str:
+        return (f"{kind} {val}: {recs[a].source} "
+                f"({recs[a].year or '—'}, {recs[a].title[:50] or '?'}) ≠ "
+                f"{recs[b].source} ({recs[b].year or '—'}, "
+                f"{recs[b].title[:50] or '?'})")
+
+    # all pairs inside a bucket (buckets are tiny: 2-3 records), never
+    # consecutive-only — a skipped member in the middle would otherwise
+    # hide the two true copies around it
+    from itertools import combinations
+    buckets: Dict[tuple, List[int]] = defaultdict(list)
+    for i, r in enumerate(recs):
+        for kind, val in (("pmid", r.pmid), ("pmcid", r.pmcid),
+                          ("doi", r.doi), ("title", r.tkey)):
+            if val:
+                buckets[(kind, val)].append(i)
+    seen: set = set()            # (a, b) — one entry per pair, strongest kind
+    conflicts: List[str] = []    # shared id, clearly different titles
+    collisions: List[str] = []   # shared key, implausible year gap
+    for (kind, val), idxs in buckets.items():
+        for a, b in combinations(idxs, 2):
+            if (a, b) in seen:
+                continue
+            seen.add((a, b))
+            ya, yb = recs[a].year, recs[b].year
+            if len(ya) == 4 and ya.isdigit() and len(yb) == 4 and yb.isdigit() \
+                    and abs(int(ya) - int(yb)) > DUP_MAX_YEAR_GAP:
+                # plausibly DISTINCT papers whose metadata collided (e.g.
+                # one reference-work backfill entry overwrote several
+                # papers) — same key, but the years rule out one paper
+                collisions.append(_fmt_pair(kind, val, a, b))
+                continue
+            ta, tb = recs[a].tkey, recs[b].tkey
+            # exact same title key, or either title unusable (furniture/
+            # cleared), or titles agree above the gate → same paper
+            if kind == "title" or not ta or not tb \
+                    or sim_of(ta, tb) >= DUP_TITLE_SIM:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[ra] = rb
+            else:
+                conflicts.append(_fmt_pair(kind, val, a, b))
+
+    groups: Dict[int, List[_DupPaper]] = defaultdict(list)
+    for i, r in enumerate(recs):
+        groups[find(i)].append(r)
+    dup_groups = sorted((g for g in groups.values() if len(g) > 1),
+                        key=lambda g: (-len(g), g[0].source))
+
+    out: List[CheckResult] = []
+    if conflicts:
+        out.append(CheckResult(
+            "dup_id_conflict", WARN,
+            f"{len(conflicts)} shared-identifier pair(s) with clearly "
+            f"different titles — NOT the same paper (metadata pollution)",
+            remedy="doctor --crossref-repair --dry-run (audit DOI ownership)",
+            details=conflicts[:4]))
+    if collisions:
+        out.append(CheckResult(
+            "dup_meta_collision", WARN,
+            f"{len(collisions)} shared-key pair(s) with implausible year "
+            f"gaps (> {DUP_MAX_YEAR_GAP} yrs) — plausibly DISTINCT papers "
+            f"whose metadata collided (backfill overwrite?)",
+            remedy="fix meta first (scripts/metadata/repair_meta.py); do "
+                   "NOT prune these as duplicates until verified",
+            details=collisions[:4]))
+
+    n_src = sum(len(g) for g in dup_groups)
+    if not dup_groups:
+        out.append(CheckResult(
+            "duplicate_papers", OK,
+            f"{len(recs)} sources, no duplicated papers"))
+    else:
+        out.append(CheckResult(
+            "duplicate_papers", WARN,
+            f"{len(dup_groups)} duplicate-paper group(s) covering {n_src} "
+            f"sources (~{n_src - len(dup_groups)} redundant copies)",
+            remedy="keep one copy per group (richest meta), prune the rest: "
+                   "scripts/remove_paper.py '<source>' (dry-run by default, "
+                   "--apply deletes)",
+            details=[f"{'+'.join(_dup_group_signals(g)) or 'transitive'}: "
+                     + "; ".join(r.source for r in g[:3])
+                     + (" …" if len(g) > 3 else "")
+                     for g in dup_groups[:5]]))
+
+    if dup_report_path and (dup_groups or conflicts or collisions):
+        _write_dup_report(dup_report_path, dup_groups, conflicts,
+                          collisions, len(recs))
+        out.append(CheckResult(
+            "dup_report", OK, f"full review list → {dup_report_path}"))
+    return out
+
+
+def _write_dup_report(out_path: str, dup_groups: List[List[_DupPaper]],
+                      conflicts: List[str], collisions: List[str],
+                      n_total: int) -> None:
+    """Human-review markdown: every duplicate group with its evidence."""
+    n_src = sum(len(g) for g in dup_groups)
+    lines = ["# Duplicate-papers report (generated by scripts/doctor.py)", "",
+             f"Generated: {__import__('datetime').datetime.now().isoformat(timespec='seconds')}",
+             f"{n_total} sources scanned; {len(dup_groups)} group(s) covering "
+             f"{n_src} sources (~{n_src - len(dup_groups)} redundant copies).",
+             "",
+             "Keep ONE copy per group (prefer the source with the richest "
+             "meta / cleanest md) and prune the rest:",
+             "`python3 scripts/remove_paper.py '<source>' --apply`", ""]
+    for gi, g in enumerate(dup_groups, 1):
+        sig = "+".join(_dup_group_signals(g)) or "transitive"
+        lines.append(f"## Group {gi} — {len(g)} copies ({sig})\n")
+        for r in sorted(g, key=lambda x: x.source):
+            ident = r.doi or r.pmid or r.pmcid or "no identifier"
+            lines.append(f"- `{r.source}` ({r.year or '—'}) — "
+                         f"{r.title[:80] or '(no title)'}  [{ident}]")
+        lines.append("")
+    if conflicts:
+        lines.append(f"## Identifier conflicts ({len(conflicts)}) — shared id, "
+                     "different titles (NOT duplicates)\n")
+        lines.extend(f"- {c}" for c in conflicts)
+        lines.append("")
+    if collisions:
+        lines.append(f"## Metadata collisions ({len(collisions)}) — shared key, "
+                     f"implausible year gap (> {DUP_MAX_YEAR_GAP} yrs)\n")
+        lines.append("These are plausibly DISTINCT papers whose metadata "
+                     "collided (e.g. one reference-work backfill entry "
+                     "overwrote several papers). FIX META — do **not** prune "
+                     "them as duplicates: `scripts/metadata/repair_meta.py`.\n")
+        lines.extend(f"- {c}" for c in collisions)
+        lines.append("")
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, out_path)
+
+
+# ---------------------------------------------------------------------------
 # C4b — parent metadata quality (DOI / authors / year) + deterministic repair
 # ---------------------------------------------------------------------------
 
@@ -477,6 +1013,109 @@ def _meta_junk_journal(journal: str, doi: str) -> bool:
                 return False   # DOI itself says this is the venue
         return True
     return False
+
+
+# ── title sanity (C4b, added 2026-10-31) ─────────────────────────────────
+# A bad title poisons three things at once: the metadata channel's
+# fingerprint, the rerank carrier text, and any title-keyed lookup. The
+# eph_rag audit (2026-10-31) found 22/4415 (0.5%) papers whose `title` was
+# journal page furniture ("www.impactjournals.com/oncotarget/ ... pp: 16851-
+# 16874"), publication-state banners ("Reviewed Preprint", "First posted
+# online …"), raw filename stems ("BHG712_2010_EphB4_inhibitor"), un-stripped
+# Zotero prefixes ("Abou Chakra et al. - 2021 - Real Title"), or Markdown-
+# wrapped real titles ("## **E-Cadherin Is Required for …**").
+#
+# Handling matches the existing junk-journal philosophy: DETERMINISTIC fixes
+# only, never invent data —
+#   * Markdown wrappers / NBSP / entity escapes → cleaned in place (the
+#     title itself is real text)
+#   * Zotero "<Authors> - <Year> - " prefix    → stripped in place (real
+#     title follows the prefix)
+#   * furniture / banners / filename stems     → CLEARED so the Crossref
+#     backfill pipeline (scripts/metadata/repair_meta.py) refills from the
+#     DOI. doctor never guesses a title.
+
+# Journal page furniture: URLs, volume/page runs, banners. Real titles can
+# contain 'Oncotarget' or 'Vol.' words — only treat as furniture when the
+# string is dominated by it (short + matches).
+_META_TITLE_FURNITURE = re.compile(
+    r"https?://\S+|www\.\S+|impactjournals|first posted online|"
+    r"reviewed preprint\s*$|corrigend(?:um|a):?\s*$|^\s*(?:volume|vol\.)\b",
+    re.I)
+# Zotero filename prefix: "<Name(s)> - <Year> - <real title>". Author segment
+# = 1-5 capitalised words (compound surnames like "Abou Chakra"), optional
+# "et al." or "and <Name>", optional year. Year is optional because some
+# stems omit it ("Zhang et al. - A mathematical framework").
+# The separator requires WHITESPACE BEFORE the hyphen (\s+-): a zero-width
+# \s*- would eat real hyphenated titles — "E-Cadherin Is Required for…"
+# matched author-segment 'E' + separator '-' and stripped the 'E-'
+# (caught by the unit sample 2026-10-31). The final lookahead must accept
+# lowercase openers too — tool-name titles ("scJoint integrates…",
+# "nnSVG for…") start lowercase; requiring [A-Z0-9] made the engine
+# back-track out of consuming the year, leaving "2022 - scJoint …"
+# (caught by the corpus sample 2026-10-31).
+# Accented initials (Álvaro-Blanco, Żylicz) are [A-Z\u00c0-\u024f] at
+# EVERY name position — plain [A-Z] missed them and left 2/888 prefixes
+# behind after the 2026-10-31 repair run (measured on eph_rag).
+_META_TITLE_ZOTERO_PREFIX = re.compile(
+    r"^[A-Z\u00c0-\u024f][\w\u00c0-\u024f'\u2010-\u2015\-]*"
+    r"(?:\s+[A-Z\u00c0-\u024f][\w\u00c0-\u024f'\u2010-\u2015\-]*){0,4}"
+    r"(?:\s+et\s+al\.)?(?:[\s,]*and\s+[A-Z\u00c0-\u024f][\w\u00c0-\u024f'\u2010-\u2015\-]*)?"
+    r"\s+-\s*(?:(?:19|20)\d{2}\s+-\s*)?"
+    r"(?=[A-Za-z0-9])")
+# Filename-stem title: word_word_Year_word… (underscores where prose has
+# spaces). Must span the WHOLE string — "E-Cadherin Is Required for…" style
+# real titles never match.
+_META_TITLE_FILENAMEISH = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")
+_META_TITLE_MD = re.compile(r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(.+?)\s*\*{0,2}\s*$")
+
+
+def _clean_title_inplace(title: str) -> str:
+    """Deterministic title normalisation. Returns the cleaned title, or ''
+    when the string is furniture and must be cleared for backfill."""
+    import html as _html
+    import unicodedata as _ud
+    t = (title or "").strip()
+    if not t:
+        return ""
+    # Unescape entities FIRST (double-escaped markup arrived as
+    # &lt;sup&gt;), then strip leftover JATS tags, then collapse whitespace.
+    for _ in range(2):
+        nxt = _html.unescape(t)
+        if nxt == t:
+            break
+        t = nxt
+    t = re.sub(r"</?[A-Za-z][\w:.-]*(?:\s[^<>]{0,200})?/?>", "", t)
+    t = re.sub(r"\s+", " ", t.replace("\xa0", " ")).strip()
+    # Strip Markdown emphasis/heading wrappers, repeatedly (**…** inside
+    # ## heading etc.).
+    while True:
+        m = _META_TITLE_MD.match(t)
+        if not m or m.group(1) == t:
+            break
+        t = m.group(1).strip(" #*_").strip()
+    if not t:
+        return ""
+    # Zotero prefix: only strip when a plausible title FOLLOWS it (>=15
+    # chars, not itself another prefix) — otherwise stripping could leave
+    # an empty shell.
+    m = _META_TITLE_ZOTERO_PREFIX.match(t)
+    if m and len(t) - m.end() >= 15:
+        t = t[m.end():].strip()
+    # Furniture: only when short enough to be dominated by it. A 90-char
+    # title mentioning 'Vol. 2' somewhere is a real title; a 90-char string
+    # that is essentially one URL + volume/page run is not.
+    if _META_TITLE_FURNITURE.search(t) and len(t) < 160:
+        # "corrigendum" alone with nothing else = banner, not a title.
+        words = t.split()
+        if len(words) <= 14:
+            return ""
+    # Pure filename stem.
+    if _META_TITLE_FILENAMEISH.match(t) and " " not in t:
+        return ""
+    return t
+
+
 _META_CLEAN_DOI = re.compile(r"^10\.\d{4,5}/\S+$")
 
 
@@ -527,6 +1166,7 @@ def check_meta_quality(cfg: dict, repair: bool = False) -> List[CheckResult]:
     findings = {
         "no_authors": [], "bad_year": [], "junk_journal": [],
         "mangled_doi": [], "fullwidth_doi": [], "filename_title": [],
+        "no_title": [], "dirty_title": [], "furniture_title": [],
     }
     repairs = []   # (fname, description) for the meta_repair result
 
@@ -589,6 +1229,20 @@ def check_meta_quality(cfg: dict, repair: bool = False) -> List[CheckResult]:
         if title and re.match(r"^(RE\d+ - |\d{6,} )", title):
             findings["filename_title"].append((fname, title[:60]))
 
+        # --- title sanity (C4b): furniture / wrappers / stale prefixes -----
+        cleaned_title = _clean_title_inplace(title)
+        if title and not cleaned_title:
+            # Furniture or banner: clear for the Crossref backfill pipeline.
+            findings["furniture_title"].append((fname, title[:60]))
+            if repair:
+                updates["title"] = ""
+        elif title and cleaned_title != title:
+            findings["dirty_title"].append((fname, title[:60]))
+            if repair:
+                updates["title"] = cleaned_title
+        elif not title:
+            findings["no_title"].append(fname)
+
         if repair and updates:
             _rewrite_parent_meta(path, chunks, updates)
             repairs.append((fname, ", ".join(sorted(updates))))
@@ -599,12 +1253,25 @@ def check_meta_quality(cfg: dict, repair: bool = False) -> List[CheckResult]:
            f"{len(f['junk_journal'])} junk-journal, {len(f['filename_title'])} filename-title"
            + (f", {len(f['fullwidth_doi'])} full-width DOI "
               f"({'repaired' if repair else 'repair available'})"
-              if f["fullwidth_doi"] else ""))
+              if f["fullwidth_doi"] else "")
+           + (f", {len(f['dirty_title'])} dirty-title, "
+              f"{len(f['furniture_title'])} furniture-title, "
+              f"{len(f['no_title'])} no-title"))
     status = OK if not any(f.values()) else WARN
     remedy = ""
     if f["no_authors"] or f["filename_title"] or (f["bad_year"] and not repair) \
             or (f["mangled_doi"] and not repair):
         remedy = "python3 scripts/metadata/repair_meta.py (Crossref-backed fill)"
+    if f["furniture_title"] or f["no_title"]:
+        # doctor never invents a title: furniture is CLEARED so the
+        # Crossref backfill (which owns the DOI) can refill it.
+        remedy = (remedy + "; " if remedy else "") + \
+            ("doctor --repair-meta (clear furniture titles) then "
+             "scripts/metadata/repair_meta.py (refill from DOI)"
+             if not repair else "scripts/metadata/repair_meta.py (refill from DOI)")
+    elif f["dirty_title"] and not repair:
+        remedy = (remedy + "; " if remedy else "") + \
+            "doctor --repair-meta (deterministic title cleaning)"
     if f["fullwidth_doi"] and not repair:
         remedy = (remedy + "; " if remedy else "") + \
             "doctor --repair-meta (deterministic local fixes)"
@@ -612,7 +1279,10 @@ def check_meta_quality(cfg: dict, repair: bool = False) -> List[CheckResult]:
                            details=([f"no-authors: {n}" for n in f["no_authors"][:3]]
                                     + [f"bad-year: {n} ({y!r})" for n, y in f["bad_year"][:3]]
                                     + [f"mangled: {n} → {d!r}" for n, d in f["mangled_doi"][:3]]
-                                    + [f"junk-journal: {n} ({j!r})" for n, j in f["junk_journal"][:2]])))
+                                    + [f"junk-journal: {n} ({j!r})" for n, j in f["junk_journal"][:2]]
+                                    + [f"furniture-title: {n} ({t!r})" for n, t in f["furniture_title"][:3]]
+                                    + [f"dirty-title: {n} ({t!r})" for n, t in f["dirty_title"][:3]]
+                                    + [f"no-title: {n}" for n in f["no_title"][:3]])))
     if repairs:
         out.append(CheckResult(
             "meta_repair", OK,
@@ -798,7 +1468,11 @@ def check_built_indexes(cfg: dict) -> List[CheckResult]:
 
 def run_doctor(skip_network: bool = False, strict: bool = False,
                doi_report: Optional[str] = None,
-               repair_meta: bool = False) -> List[CheckResult]:
+               dup_report: Optional[str] = None,
+               repair_meta: bool = False,
+               crossref_repair: bool = False,
+               crossref_dry_run: bool = False,
+               crossref_limit: int = 0) -> List[CheckResult]:
     cfg = get_config()
     checks: List[Callable] = [
         lambda: check_built_indexes(cfg),
@@ -807,6 +1481,9 @@ def run_doctor(skip_network: bool = False, strict: bool = False,
         lambda: check_index_drift(cfg, strict),
         lambda: check_reference_graph(cfg),
         lambda: check_doi_quality(cfg, doi_report, strict),
+        lambda: check_duplicate_papers(cfg, dup_report),
+        lambda: check_doi_crossref(cfg, crossref_repair, crossref_dry_run,
+                                   crossref_limit),
         lambda: check_meta_quality(cfg, repair=repair_meta),
         lambda: check_retractions(cfg, strict),
         lambda: check_disk(cfg),
@@ -853,13 +1530,27 @@ def main():
                     help="offline run (no Zotero probe)")
     ap.add_argument("--doi-report", metavar="PATH",
                     help="write full DOI issue review list to PATH")
+    ap.add_argument("--dup-report", metavar="PATH",
+                    help="write full duplicate-paper review list to PATH")
     ap.add_argument("--repair-meta", action="store_true",
                     help="fold full-width CJK DOIs in parent files (lossless NFKC)")
+    ap.add_argument("--crossref-repair", action="store_true",
+                    help="verify duplicate-DOI groups against Crossref and "
+                         "rewrite wrong meta.doi in parent_store (network)")
+    ap.add_argument("--crossref-dry-run", action="store_true",
+                    help="Crossref audit only: write the review list, "
+                         "change no parent file")
+    ap.add_argument("--crossref-limit", type=int, default=0, metavar="N",
+                    help="stop after N duplicate-DOI groups (smoke tests)")
     argv = parse_kb_arg()
     args = ap.parse_args(argv)
     results = run_doctor(skip_network=args.skip_network, strict=args.strict,
                          doi_report=args.doi_report,
-                         repair_meta=args.repair_meta)
+                         dup_report=args.dup_report,
+                         repair_meta=args.repair_meta,
+                         crossref_repair=args.crossref_repair,
+                         crossref_dry_run=args.crossref_dry_run,
+                         crossref_limit=args.crossref_limit)
     n_fail = sum(1 for r in results if r.status == FAIL)
     if args.json:
         print(json.dumps({
