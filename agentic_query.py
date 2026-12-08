@@ -37,19 +37,30 @@ from src.agent_tools import create_tools
 def create_llm():
     """Create LLM client for agentic RAG.
 
-    Default: fast cloud glm-5.2 (supports function calling + JSON mode, all
-    tasks incl. final generation). Override via env vars:
-        LLM_URL   (default http://localhost:11434/v1 — OpenAI-compatible gateway)
-        LLM_MODEL (default glm-5.2:cloud)
-        LLM_API_KEY (default "not-required" — the gateway doesn't validate it)
+    GPU guard (src/gpu_guard.py): if the local vLLM GPU (:5015) is saturated,
+    route to the cloud gateway (:11434) instead. Env switches:
+        BIB_RAG_GPU_GUARD=0    force local, skip the probe
+        BIB_RAG_FORCE_CLOUD=1  force cloud
+    Explicit LLM_URL/LLM_MODEL env vars still win over the guard (unchanged).
+
+    Default when GPU is free: local Qwen3.8-27B via vLLM :5015 (supports
+    function calling + JSON mode, 262k ctx). Cloud fallback: glm-5.2:cloud.
     NOTE: kimi-k3:cloud is a pure reasoning model — its function calling and
     structured output fail through the OpenAI-compat gateway endpoint. Use
     glm-5.2 or deepseek-v4-flash instead.
     To fall back to local Qwen3.8-27B, set LLM_URL=http://localhost:5015/v1
     and LLM_MODEL=/path/to/model.gguf
     """
-    llm_url = os.environ.get("LLM_URL", "http://localhost:11434/v1")
-    model_name = os.environ.get("LLM_MODEL", "glm-5.2:cloud")
+    from src.gpu_guard import pick_llm
+
+    if os.environ.get("LLM_URL") or os.environ.get("LLM_MODEL"):
+        # Explicit env vars win — guard never overrides an explicit choice.
+        llm_url = os.environ.get("LLM_URL", "http://localhost:5015/v1")
+        model_name = os.environ.get("LLM_MODEL", "qwen38-27b-2x256k")
+        note = "explicit LLM_URL/LLM_MODEL env"
+    else:
+        llm_url, model_name, note = pick_llm()
+    print(f"🧭 LLM route: {model_name} @ {llm_url}  [{note}]", file=sys.stderr)
     api_key = os.environ.get("LLM_API_KEY", "not-required")
 
     # Bound decode length for slow local models: a 27B GGUF at ~33 t/s takes

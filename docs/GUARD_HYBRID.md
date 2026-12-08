@@ -36,18 +36,152 @@ snowballing tools return `NO_REFERENCE_GRAPH` with instructions.
 - `CITATION_LEXICAL_THRESHOLD` (0.15), `CITATION_RARE_TOKENS` (3),
   `ZOTERO_MATCH_MIN_SIM` (0.55), `ZOTERO_MATCH_MIN_DOI_PREFIX` (8)
 
+### Retrieval precision and citation accuracy (2026-12-03)
+
+Measured on the eph_rag gold set (`data/gold_retrieval_v2.jsonl`, 120 queries:
+40 that name a paper, 40 title-like, 40 paraphrased), at paper level. The
+number is the share of queries whose gold paper is in the top 5 / is first.
+
+Agent path (`search_child_chunks`, what `scripts/eval_retrieval.py` measures):
+
+| | before | after |
+|---|---|---|
+| names a paper ("Janes 2011 J Cell Biol …") | 0.775 / 0.575 | **1.000 / 0.850** |
+| title-like | 0.925 / 0.850 | 0.950 / 0.850 |
+| paraphrased | 0.575 / 0.325 | 0.575 / 0.300 |
+| all | 0.758 / 0.583 | **0.842 / 0.667** |
+
+CLI path (`query_bib_rag.search`), source level, k=5 — the entry point
+everyday queries go through. It was **dense-only**: it shared the
+post-fusion pipeline but never the BM25 or metadata channels, so a paper
+named in the query could not be found here while the agentic path found it
+(`HYBRID_SEARCH=0` restores dense-only):
+
+| | dense-only (before) | hybrid (after) |
+|---|---|---|
+| names a paper | 0.550 / 0.401 | **1.000 / 0.896** |
+| title-like | 0.800 / 0.708 | 0.925 / 0.833 |
+| paraphrased | 0.475 / 0.332 | 0.500 / 0.349 |
+| all | 0.608 / 0.480 | **0.808 / 0.693** |
+
+What changed, and the switch that restores each earlier behaviour:
+
+- **Metadata channel** (`src/hybrid_search.py`). The channel matched a
+  query against each paper's title/authors/journal/year with every term
+  required, so "Liang **et al.** 2024 Nature Communications PROST …" could
+  never match: "et" and "al" are in no fingerprint. Filler words are now
+  dropped before the match, and for a query that names a paper (a year or
+  "et al") sources carrying at least half the remaining terms are added
+  term by term. 31 of the 32 paper-naming queries the old match missed are
+  now found. The partial match is deliberately **not** run for topical
+  questions: it cost them 10 points of rank-1 accuracy.
+  `META_FALLBACK=0` (old single match) · `META_OR_COVERAGE` (0.5; `0` =
+  strict match only) · `META_TERM_SOURCES` (64).
+- **CLI hybrid integration** (`src/query_bib_rag.py`). `search()` fetched
+  only dense candidates, fused nothing, and reranked: the everyday entry
+  point had none of the hybrid retrieval the agent has. It now feeds its
+  dense pool through `HybridIndex().search` (BM25 + metadata + RRF) before
+  the shared post-fusion stage, and maps FTS-side hits back to CLI shape
+  with their paper's metadata from the parent store.
+  `HYBRID_SEARCH=0` (dense-only, the previous behaviour).
+- **Rerank input.** Metadata-channel results are reranked *with* their
+  "title · authors · journal · year" header. Stripping it first (the
+  2026-10-30 default) cost 7 queries and gained none: the header is where
+  a query naming a paper matches. `RERANK_STRIP_FINGERPRINT=1` restores the strip.
+- **Rank fusion.** The cross-encoder used to have the final word on order,
+  and it is not reproducible between calls to better than ~0.04, so equal
+  candidates were ordered arbitrarily. For queries naming a paper its rank
+  is now fused with the multi-channel consensus rank, which stops the
+  cross-encoder from demoting a paper every channel agrees on (it did on
+  22 of the 120 queries). Topical questions are **not** fused: the
+  cross-encoder judges them better, and every weight tried cost the
+  paraphrased tier. `RERANK_FUSE` (topical, 0) · `RERANK_FUSE_ENTITY` (1.0).
+- **Citation guard** (`src/citation_guard.py`). A correct citation written
+  as the file name a model composes — "Janes et al. - 2011 - Eph receptor
+  function is ….md" — was dropped as unverifiable: author, year, "et", "al"
+  and "md" push its title overlap just under the 0.6 threshold (0.583). A
+  line now also resolves when it contains ≥60% of a title's tokens. Each
+  surviving line is written under the paper's real file name, and a paper
+  is listed once — also when the library holds it under several file names
+  and the model cited both. On a captured answer, 11 lines naming 4 invented
+  files became 7 lines naming 7 real ones. `CITATION_CANON=0`.
+- **Prompts** (`src/agent_prompts.py`). The Sources instructions now ask for
+  file names copied exactly from the tool output and only for papers the
+  answer relies on. `BIB_RAG_PROMPT_SOURCES=0` (legacy wording).
+- **Reranker robustness** (`src/reranker.py`). A query too long for the
+  server's micro-batch made every pair fail, and the whole pool shipped
+  un-reranked. The documents, and a long query, are now shrunk and retried.
+  `RERANK_MAX_SHRINKS` (3) · `RERANK_MIN_DOC_CHARS` (200) ·
+  `RERANK_MIN_QUERY_CHARS` (400).
+
+### End-to-end answers (11 gold questions, one model)
+
+The full `data/gold_faithfulness.jsonl` (33 rows) could not be A/B'd in one
+sitting: the local 27B model ran >20 min on its first question, and the cloud
+gateway reached its session usage limit mid-run. The comparison below is the
+11 questions both configurations completed on the same pinned model
+(glm-5.3-flash), same code, switches off/on. Claims are the ledger's
+"zero verified/external evidence" share.
+
+| | before | after |
+|---|---|---|
+| answers citing the expected paper | 9/11 | **11/11** |
+| answers with a repeated paper | 3 | 2 |
+| unsupported claims | 0 | 0 |
+
+The raw `citation_accuracy` (share of Source *lines* that are the expected
+paper) moved 0.215 → 0.184: it falls when an answer cites more papers, so it
+says nothing about correctness here. The mean source-list size did not shrink
+(~9–10 lines): the prompt change asking for only the papers relied on did
+not change the model's behaviour; the guard's canonicalization and dedupe are
+what removed the duplicates and the invented names. The refusal rows were
+never measured end-to-end (the baseline run lost them to the usage limit).
+
+Two eval-harness defects found by this run are fixed:
+
+- the refusal scorer counted a marker phrase anywhere in the body — a full
+  paper summary discussing "not answerable" questions scored as a refusal.
+  A marker now needs an answer with no Sources section.
+- `split_answer_sources` counted the guard's own HTML report as a source
+  line; it was re-bulleted into rebuilt Sources sections and reached the
+  claim ledger and citation metrics as a bogus entry.
+
+Not changed, because measurement did not support it: the citation-graph and
+provenance boosts (`RAG_CITE_BOOST`, `BIB_RAG_PROVENANCE`). On this gold set
+they alter no result with either setting; the citation boost's arithmetic was
+corrected (it multiplied negative scores downward) without effect. The
+paraphrased tier is unchanged and remains the weakest: those queries need
+different vocabulary in the query itself, not a different ranking —
+sub-query expansion was measured (SUBQUERY_EXPAND=1) and gained nothing there
+while costing 3× the latency.
+
+### Evaluating a change
+
+```
+eph-rag scripts/eval_retrieval.py --gold <library>/data/gold_retrieval_v2.jsonl --k 5
+```
+
+It calls the production `apply_post_fusion`, so a change there is measured.
+Two cautions learned the hard way: the library holds 152 papers under more
+than one file name (PMID stem and author-year-title), so a run that returns
+the other copy scores as a miss at source level; and reranker scores shift
+slightly with concurrent requests, so compare runs made under the same load.
+
 ## How the citation guard works (collect_answer tail)
 
 1. Parse the answer's final `**Sources:**` section into lines.
 2. Resolve each line to a parent_id: literal id → filename match against the
    `source` part of `retrieval_keys` → `Parent ID:` hint → fuzzy title
-   (Jaccard ≥ 0.6).
+   (Jaccard ≥ 0.6, or the line containing ≥60% of a title's tokens).
 3. Lines that resolve to NOTHING are DROPPED (paper-qa: unanchored citation
    = hallucination risk; deterministic, not LLM-discipline).
-4. Kept lines are lexically spot-checked against the parent's full text;
+4. Resolved lines are rewritten under the paper's real file name, and each
+   paper is kept once (a composed name beside the real one is one citation,
+   not two).
+5. Kept lines are lexically spot-checked against the parent's full text;
    near-zero overlap gets a ⚠️ annotation (not dropped — paraphrase-heavy
    but legitimate citations survive).
-5. An HTML comment records how many lines were removed.
+6. An HTML comment records how many lines were removed.
 
 ## Agent-facing changes
 

@@ -115,11 +115,21 @@ neuro-rag add_papers.py /path/to/pdf/dir/
 
 1. **Convert** PDFs → md (pymupdf4llm), keep md + PDF in durable storage.
 2. **Index** (batch, incremental): `neuro-rag add_papers.py <dir>`
+   This now includes **Step 3b** postprocess: per-paper metadata audit →
+   pmid/pmcid backfill from NCBI idconv/esearch (DOI-keyed) → Crossref
+   backfill of remaining missing/damaged fields (`scripts/metadata/repair_meta.py`,
+   fill-only; only runs when a new paper still has biblio gaps) → chroma meta
+   sync → article_type/topic classification (`scripts/classify_papers.py`,
+   resumable CSV) → tag application (`scripts/metadata/apply_tags.py`,
+   incremental). Skip it with `--no-postprocess`, or keep metadata repair only
+   with `--no-classify`; the CSV defaults to `<library>/outputs/paper_lib_tags.csv`
+   (`--tags-csv` to change).
 3. **Classify** article_type + topics with `scripts/classify_papers.py`
    (works on any domain: pass `--domain-topics "your,seed,topics"`; ~0.5 papers/s,
    run in the background). Feed title+abstract, not title alone — titles miss
-   method papers (`--md-dir` mode does this automatically).
-4. **Apply tags**: `neuro-rag scripts/apply_tags.py outputs/<name>_tags.csv`
+   method papers (`--md-dir` mode does this automatically). Only needed for
+   bulk reclassification; new ingests are classified by step 2.
+4. **Apply tags**: `neuro-rag scripts/metadata/apply_tags.py --csv outputs/<name>_tags.csv`
    (writes `article_type` + `topic_<kw>:1` keys into chunk metadata).
 5. **Fill in** `<name>_rag/CONTEXT.md` with your domain vocabulary — the
    writer/grill/agentic tools read it to constrain generation.

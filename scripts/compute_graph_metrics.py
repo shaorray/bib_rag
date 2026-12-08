@@ -95,6 +95,32 @@ def main():
     log(f"graph: {len(nodes)} nodes, {len(edges)} edges "
         f"({g.get('edge_def', '')})")
 
+    # -- edge-id space normalization -----------------------------------------
+    # Some citation_graph.json builds key edges by PMID ([citing_pmid,
+    # cited_pmid]) while nodes are keyed by source stem. If any edge endpoint
+    # is not a node key, try to map PMID -> source via each node's `pmid`
+    # field, then drop edges that still don't resolve.
+    node_keys = set(nodes.keys())
+    if edges and any(
+            (e[0] not in node_keys) or (e[1] not in node_keys) for e in edges):
+        pm2src = {}
+        for s, nd in nodes.items():
+            p = str(nd.get("pmid") or "").strip()
+            if p:
+                pm2src.setdefault(p, s)
+        mapped, dropped = [], 0
+        for e in edges:
+            a, b = str(e[0]), str(e[1])
+            sa = a if a in node_keys else pm2src.get(a)
+            sb = b if b in node_keys else pm2src.get(b)
+            if sa and sb:
+                mapped.append((sa, sb))
+            else:
+                dropped += 1
+        log(f"edge-id remap: PMID->source applied; kept {len(mapped)} "
+            f"edges, dropped {dropped} unresolvable")
+        edges = mapped
+
     import networkx as nx
     G = nx.DiGraph()
     G.add_nodes_from(nodes.keys())

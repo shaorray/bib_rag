@@ -92,12 +92,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--csv", required=True, action="append",
                     help="tags CSV from classify_papers.py (repeatable)")
+    ap.add_argument("--sources", metavar="PATH",
+                    help="only touch these sources: file with one source per line "
+                         "or a CSV with a `source` column (incremental runs; "
+                         "avoids the full 5000-chunk-at-a-time collection scan)")
     ap.add_argument("--dry-run", action="store_true", help="only report, don't write")
     ap.add_argument("--batch", type=int, default=2000, help="chunks per update call")
     args = ap.parse_args()
 
     tags = load_tags(args.csv)
     print(f"loaded {len(tags)} tagged sources from {len(args.csv)} CSV(s)")
+
+    only = None
+    if args.sources:
+        only = set()
+        with open(args.sources, newline="", encoding="utf-8") as f:
+            head = f.readline()
+            f.seek(0)
+            if head.startswith("source,") or "," in head:
+                only.update(r.get("source", "").strip()
+                            for r in csv.DictReader(f))
+            else:
+                only.update(line.strip() for line in f)
+        only.discard("")
+        tags = {s: t for s, t in tags.items() if s in only}
+        print(f"limited to {len(tags)} of {len(only)} requested sources")
 
     import chromadb
     col = chromadb.PersistentClient(path=CHROMA_DB_PATH).get_collection(COLLECTION)
@@ -119,36 +138,50 @@ def main():
         if updated % 20000 < args.batch:
             print(f"...{updated} chunks ({time.time()-t0:.0f}s)", file=sys.stderr)
 
-    while True:
-        r = col.get(include=["metadatas"], limit=page, offset=offset)
-        ids, metas = r["ids"] or [], r["metadatas"] or []
-        if not ids:
-            break
-        for cid, m in zip(ids, metas):
-            src = m.get("source", "")
-            tag = tags.get(src)
-            if tag is None:
-                continue
-            matched_sources.add(src)
-            topics_json, tps = parse_topics(tag["topics"])
-            new = dict(m)
-            new["article_type"] = tag["article_type"]
-            new["topics"] = topics_json
-            # replace stale boolean topic keys: chroma update() MERGES metadata,
-            # absent keys are kept — a key is only deleted by setting it to
-            # None. So per chunk: None-out every existing topic_* key, then
-            # re-write the keys derived from the clean topics list.
-            for k in [k for k in new if k.startswith("topic_")]:
-                new[k] = None
-            for kw in tps:
-                if kw:
-                    new[f"topic_{kw}"] = 1
-            batch_ids.append(cid)
-            batch_metas.append(new)
-            if len(batch_ids) >= args.batch:
-                flush()
-        offset += page
-    flush()
+    def absorb(cid, m):
+        """Queue one chunk's metadata rewrite; True when it carried a tag."""
+        nonlocal updated
+        src = m.get("source", "")
+        tag = tags.get(src)
+        if tag is None:
+            return False
+        matched_sources.add(src)
+        topics_json, tps = parse_topics(tag["topics"])
+        new = dict(m)
+        new["article_type"] = tag["article_type"]
+        new["topics"] = topics_json
+        # replace stale boolean topic keys: chroma update() MERGES metadata,
+        # absent keys are kept — a key is only deleted by setting it to
+        # None. So per chunk: None-out every existing topic_* key, then
+        # re-write the keys derived from the clean topics list.
+        for k in [k for k in new if k.startswith("topic_")]:
+            new[k] = None
+        for kw in tps:
+            if kw:
+                new[f"topic_{kw}"] = 1
+        batch_ids.append(cid)
+        batch_metas.append(new)
+        if len(batch_ids) >= args.batch:
+            flush()
+        return True
+
+    if only is not None:
+        # incremental path: one filtered get per requested source
+        for src in sorted(tags):
+            r = col.get(where={"source": src}, include=["metadatas"])
+            for cid, m in zip(r["ids"] or [], r["metadatas"] or []):
+                absorb(cid, m)
+        flush()
+    else:
+        while True:
+            r = col.get(include=["metadatas"], limit=page, offset=offset)
+            ids, metas = r["ids"] or [], r["metadatas"] or []
+            if not ids:
+                break
+            for cid, m in zip(ids, metas):
+                absorb(cid, m)
+            offset += page
+        flush()
 
     untagged = set(tags) - matched_sources
     print(f"done: {updated} chunks across {len(matched_sources)} sources updated, "

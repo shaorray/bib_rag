@@ -595,6 +595,18 @@ def collect_answer(state: AgentState):
                 tool_messages=state.get("messages") or [])
             if report.get("dropped"):
                 guard_note = f"[citation_guard] removed {report['dropped']} unverifiable source line(s)"
+            # Source-name hygiene is reported, not silent: the reader should be
+            # able to tell that a listed name was rewritten to the real file.
+            n_canon = report.get("canonicalized") or 0
+            n_merged = report.get("merged") or 0
+            if n_canon or n_merged:
+                parts = []
+                if n_canon:
+                    parts.append(f"rewrote {n_canon} source name(s) to the real file name")
+                if n_merged:
+                    parts.append(f"merged {n_merged} duplicate source line(s)")
+                note = "[citation_guard] " + "; ".join(parts)
+                guard_note = f"{guard_note}; {note}" if guard_note else note
             # haiku.rag-style citation policy: an answer whose Sources were
             # ALL hallucinated (every line dropped) must not ship — set the
             # redirect flag so the graph can send the agent back to the

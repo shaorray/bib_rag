@@ -279,9 +279,14 @@ def main(argv=None) -> int:
                 updates["year"] = ry
         if (not journal or _junk_journal(journal)) and rj:
             updates["journal"] = rj
-        if rd:
-            # always write the verified canonical DOI — meta.doi may still be
-            # the mangled form even when the cleaned query form matched it
+        if rd and rd != doi:
+            # write the verified canonical DOI only when it differs from the
+            # stored value — meta.doi may be a mangled/uppercase form even
+            # when the cleaned query form matched. Unconditional writes made
+            # non-convergent papers (e.g. preprints whose Crossref record has
+            # no journal, so needs_repair() stays true forever) count as
+            # "repaired" on EVERY run and re-trigger the chroma sync
+            # (observed 2026-12-08: 121 phantom repairs per run).
             updates["doi"] = rd
 
         if not updates:

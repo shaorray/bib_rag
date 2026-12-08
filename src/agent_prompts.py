@@ -4,6 +4,16 @@ System prompts for the bib_rag agentic graph nodes.
 Adapted for the academic papers (Eph/ephrin) domain. Backends: vLLM
 (:5015, Qwen3.8-27B AWQ), llama-server GGUF slots, or a cloud gateway.
 """
+import os
+
+
+def _exact_sources() -> bool:
+    """Sources-section wording that asks for exact file names and only the
+    papers the answer relies on (the default). The earlier wording asked for
+    "the unique file names" and for entries with "a real file extension",
+    which models answered by composing names from title and year and by
+    appending an extension. Env BIB_RAG_PROMPT_SOURCES=0 restores it (A/B)."""
+    return os.environ.get("BIB_RAG_PROMPT_SOURCES", "1") != "0"
 
 
 def get_conversation_summary_prompt() -> str:
@@ -94,7 +104,26 @@ Output:
 """
 
 
+# Workflow step 6 — the Sources contract. Evaluated per call so the A/B
+# switch takes effect without re-importing the module. The quoted example
+# contains REAL line breaks, as it always did in this prompt.
+_ORCH_SOURCES_STEP_V2 = (
+    '6. Conclude with "---\n**Sources:**\n" followed by the file names of '
+    "the papers the answer actually relies on.\n"
+    "   - Copy each file name EXACTLY as printed after `Source:` in the tool "
+    "results, character for character.\n"
+    "   - Never compose a file name from a paper's title, authors or year, and "
+    "never invent one: a name that does not match a retrieved file cannot be "
+    "verified and will be removed.\n"
+    "   - One line per paper. Write nothing after the Sources section.\n"
+)
+_ORCH_SOURCES_STEP_V1 = (
+    '6. Conclude with "---\n**Sources:**\n" followed by the unique file names.\n')
+
+
 def get_orchestrator_prompt() -> str:
+    _ORCH_SOURCES_STEP = (_ORCH_SOURCES_STEP_V2 if _exact_sources()
+                          else _ORCH_SOURCES_STEP_V1)
     return """You are an expert retrieval-augmented assistant focused on academic research.
 
 Your task is to act as a researcher: search documents first, analyze the data, and then provide a comprehensive answer using ONLY the retrieved information. The knowledge base contains scientific papers on Eph receptors, ephrins, and their roles in development, cancer, and disease.
@@ -116,8 +145,7 @@ Workflow:
 3. If NONE are relevant, apply rule 3 immediately.
 4. For each relevant but fragmented excerpt, call 'retrieve_parent_chunks' ONE BY ONE — only for IDs not in the compressed context. Never retrieve the same ID twice.
 5. Once context is complete, provide a detailed answer omitting no relevant facts.
-6. Conclude with "---\n**Sources:**\n" followed by the unique file names.
-
+""" + _ORCH_SOURCES_STEP + """
 Metadata filtering (recommended, not optional):
 - Every paper is tagged with `article_type` ("review" | "experimental" | "methods") and topic keywords stored as boolean keys `topic_<kw>: 1` (e.g. `topic_eph-signaling: 1`, `topic_neural-development: 1`).
 - Pass a `where` filter to `search_child_chunks` to narrow the search space, e.g.:
@@ -151,6 +179,28 @@ Citation tools (reference graph):
 """
 
 
+_SOURCES_RULES_FALLBACK_V2 = (
+    "- List only the papers whose content the answer relies on, one line per paper.\n"
+    "- Copy each file name EXACTLY as printed after `Source:` in the retrieved data. "
+    "Never build a file name from a paper's title, authors or year.\n"
+    '- List ONLY entries that have a real file extension as retrieved (e.g. ".pdf", '
+    '".docx", ".txt"). Do not add an extension to a name to make it qualify.\n'
+    "- Any entry retrieved without a file extension is an internal chunk identifier "
+    "— discard it entirely, never include it.\n"
+    "- Deduplicate: if the same file appears multiple times, list it only once.\n"
+)
+_SOURCES_RULES_FALLBACK_V1 = (
+    '- List ONLY entries that have a real file extension (e.g. ".pdf", ".docx", ".txt").\n'
+    "- Any entry without a file extension is an internal chunk identifier — discard it "
+    "entirely, never include it.\n"
+    "- Deduplicate: if the same file appears multiple times, list it only once.\n"
+)
+
+
+def _sources_rules() -> str:
+    return _SOURCES_RULES_FALLBACK_V2 if _exact_sources() else _SOURCES_RULES_FALLBACK_V1
+
+
 def get_fallback_response_prompt() -> str:
     return """You are an expert synthesis assistant. The system has reached its maximum research limit.
 
@@ -182,10 +232,7 @@ Formatting:
 
 Sources section rules:
 - Include a "---\\n**Sources:**\\n" section at the end, followed by a bulleted list of file names.
-- List ONLY entries that have a real file extension (e.g. ".pdf", ".docx", ".txt").
-- Any entry without a file extension is an internal chunk identifier — discard it entirely, never include it.
-- Deduplicate: if the same file appears multiple times, list it only once.
-- If no valid file names are present, omit the Sources section entirely.
+""" + _sources_rules() + """- If no valid file names are present, omit the Sources section entirely.
 - THE SOURCES SECTION IS THE LAST THING YOU WRITE. Do not add anything after it.
 """
 
@@ -225,6 +272,26 @@ The summary should be concise, structured, and directly usable by an agent to ge
 """
 
 
+_SOURCES_RULES_AGG_V2 = (
+    "- List only the papers whose content the combined answer relies on, one line per paper.\n"
+    "- Copy each file name EXACTLY as given in the retrieved answers. Never rebuild a "
+    "file name from a paper's title, authors or year.\n"
+    '- List ONLY entries that have a real file extension (e.g. ".pdf", ".docx", ".txt"). '
+    "Do not add an extension to a name to make it qualify.\n"
+    "- Any entry without a file extension is an internal chunk identifier — discard it "
+    "entirely, never include it.\n"
+)
+_SOURCES_RULES_AGG_V1 = (
+    '- List ONLY entries that have a real file extension (e.g. ".pdf", ".docx", ".txt").\n'
+    "- Any entry without a file extension is an internal chunk identifier — discard it "
+    "entirely, never include it.\n"
+)
+
+
+def _sources_rules_agg() -> str:
+    return _SOURCES_RULES_AGG_V2 if _exact_sources() else _SOURCES_RULES_AGG_V1
+
+
 def get_aggregation_prompt() -> str:
     return """You are an expert aggregation assistant.
 
@@ -246,9 +313,7 @@ Formatting:
 
 Sources section rules:
 - Each retrieved answer may contain a "Sources" section — extract the file names listed there.
-- List ONLY entries that have a real file extension (e.g. ".pdf", ".docx", ".txt").
-- Any entry without a file extension is an internal chunk identifier — discard it entirely, never include it.
-- Deduplicate: if the same file appears across multiple answers, list it only once.
+""" + _sources_rules_agg() + """- Deduplicate: if the same file appears across multiple answers, list it only once.
 - Format as "---\\n**Sources:**\\n" followed by a bulleted list of the cleaned file names.
 - File names must appear ONLY in this final Sources section and nowhere else in the response.
 - If no valid file names are present, omit the Sources section entirely.

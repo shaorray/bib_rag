@@ -116,6 +116,35 @@ def index_paper(md_path, meta_override=None):
     print(f"  Year:  {meta.get('year', 'N/A')}")
     print(f"  DOI:   {meta.get('doi', 'N/A')}")
 
+    # Content guard (2026-10-19): the pipeline previously indexed whatever
+    # document sat at a path, without checking it matched the intended paper —
+    # three eph_rag sources ended up as the same unrelated Italian JSTOR
+    # article. Refuse to index a document whose content clearly isn't the paper
+    # its metadata claims. Controlled by BIB_RAG_CONTENT_GUARD (default: on).
+    _guard_mode = os.environ.get('BIB_RAG_CONTENT_GUARD', 'on').lower()
+    if _guard_mode not in ('0', 'off', 'false', 'no'):
+        try:
+            try:
+                from .content_guard import check_document
+            except ImportError:
+                from content_guard import check_document
+            _verdict = check_document(cleaned, expected_title=meta.get('title', ''),
+                                      expected_doi=meta.get('doi', ''),
+                                      source=md_path.name)
+            print(f"  Guard: {_verdict.verdict} (sim={_verdict.similarity:.2f}) "
+                  f"— {_verdict.reason}")
+            if _verdict.reject:
+                print(f"  ❌ REJECTED: {_verdict.reason}")
+                print(f"     expected: {_verdict.expected_title[:80]}")
+                print(f"     scraped : {_verdict.scraped_title[:80]}")
+                return False
+        except Exception as _e:
+            # A guard that crashes must not block ingestion; log and continue.
+            print(f"  ⚠️  content guard unavailable ({type(_e).__name__}: {_e}) — proceeding")
+        if _guard_mode == 'strict' and _verdict.verdict in ('REVIEW', 'UNKNOWN'):
+            print(f"  ❌ strict mode: refusing {_verdict.verdict} verdict")
+            return False
+
     # Create parent chunks
     parents = create_parent_chunks(cleaned, md_path.name, meta)
     if not parents:

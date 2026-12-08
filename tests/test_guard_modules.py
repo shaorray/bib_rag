@@ -1140,8 +1140,12 @@ def test_local_parallel_tool_call_cap():
                                 "id": f"call_{i}"} for i in range(n)]
 
     orig_url, orig_model = os.environ.get("LLM_URL"), os.environ.get("LLM_MODEL")
+    # :5015 is vLLM (wide budget) by default since vLLM support; the slow
+    # llama-server slot path these assertions describe needs VLLM_SERVE=0.
+    orig_serve = os.environ.get("VLLM_SERVE")
     try:
         os.environ["LLM_URL"] = "http://localhost:5015/v1"
+        os.environ["VLLM_SERVE"] = "0"
         resp = an._cap_parallel_tool_calls(FakeAIMessage(3))
         assert len(resp.tool_calls) == 1, resp.tool_calls
         # cloud round untouched (fresh instance — the cap mutates in place)
@@ -1158,6 +1162,10 @@ def test_local_parallel_tool_call_cap():
             os.environ["LLM_URL"] = orig_url
         if orig_model is not None:
             os.environ["LLM_MODEL"] = orig_model
+        if orig_serve is None:
+            os.environ.pop("VLLM_SERVE", None)
+        else:
+            os.environ["VLLM_SERVE"] = orig_serve
     print("  ✓ local slot: parallel tool calls capped to 1/round; cloud untouched")
 
 
@@ -1168,12 +1176,18 @@ def test_agent_tools_local_budget_default():
     import importlib
     from src import agent_tools as at
     orig_url = os.environ.get("LLM_URL")
+    orig_serve = os.environ.get("VLLM_SERVE")
     try:
         os.environ["LLM_URL"] = "http://localhost:5015/v1"
+        os.environ["VLLM_SERVE"] = "0"   # llama-server slot, not vLLM (see above)
         importlib.reload(at)
         assert at.RETRIEVE_PARENT_MAX_CHARS == 4000, at.RETRIEVE_PARENT_MAX_CHARS
         assert at._is_local_llm() is True
     finally:
+        if orig_serve is None:
+            os.environ.pop("VLLM_SERVE", None)
+        else:
+            os.environ["VLLM_SERVE"] = orig_serve
         if orig_url is None:
             os.environ.pop("LLM_URL", None)
         else:

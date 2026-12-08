@@ -80,9 +80,20 @@ def has_refusal_marker(answer_body: str) -> bool:
 
 
 def score_refusal(answer: str, refusal_expected: bool):
-    """refusal_correctness = (expected AND marker) OR (unexpected AND none)."""
-    body = strip_sources_section(answer)
-    marker_present = has_refusal_marker(body)
+    """refusal_correctness = (expected AND marker) OR (unexpected AND none).
+
+    A marker only counts as a refusal when the answer also has no Sources
+    section: a genuine refusal cites nothing. Scoring the marker alone made
+    any answer that merely CONTAINS one of the phrases in prose (e.g.
+    'not answerable' inside a discussion of open questions) count as a
+    refused answer.
+    """
+    from citation_guard import split_answer_sources
+    try:
+        body, source_lines, _ = split_answer_sources(answer or "")
+    except Exception:
+        body, source_lines = answer or "", []
+    marker_present = has_refusal_marker(body) and not source_lines
     if refusal_expected:
         return marker_present, marker_present
     return not marker_present, marker_present
@@ -288,6 +299,12 @@ def main():
             "refusal_marker_present": marker_present,
             "low_confidence_exposure": round(weak_exposure, 3),
             "answer_chars": len(answer),
+            # The answer itself, so a score can be audited afterwards: which
+            # source names were listed, whether any repeats a paper, whether
+            # a name matches a file that exists. Scores alone cannot say why.
+            "answer": answer,
+            "source_lines": source_lines,
+            "expected_sources": expected,
         })
         print(f"  [{r.get('id')}] hall={hall_rate:.2f} "
               f"cit={('—' if cit_acc is None else f'{cit_acc:.2f}')} "

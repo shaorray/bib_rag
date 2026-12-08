@@ -153,6 +153,16 @@ def test_refusal_correctness_not_expected_but_refuses():
     assert ok is False
 
 
+def test_refusal_marker_in_prose_of_a_cited_answer_does_not_count():
+    # measured on a real answer: a full paper summary whose discussion
+    # mentioned "not answerable" was scored as a refusal
+    ans = ("Hall 2024 shows cytoneme signaling patterns tissues. Some open "
+           "questions remain not answerable with current imaging methods.\n\n"
+           "**Sources:**\n- Hall et al. - 2024 - Cytoneme.md\n")
+    ok, marker = ef.score_refusal(ans, refusal_expected=False)
+    assert marker is False and ok is True
+
+
 def test_refusal_marker_in_sources_section_does_not_count():
     # marker ONLY in the Sources section → body is clean → not a refusal
     ans = "Eph receptors mediate axon guidance.\n\n**Sources:**\n- no literature supporting this claim anywhere\n"

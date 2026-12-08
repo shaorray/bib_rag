@@ -146,28 +146,57 @@ def _extract_json_obj(content):
         return None
 
 
-def classify_batch(papers, client, llm_model, schema="string", max_tokens_cap=8000):
+# Flipped to False the first time a server rejects chat_template_kwargs;
+# every later call then skips the thinking-off hint (no repeated penalties).
+_THINKING_SUPPORTED = True
+
+
+def classify_batch(papers, client, llm_model, schema="string", max_tokens_cap=8000,
+                   disable_thinking=False):
     """Classify [(source, text), ...] in one LLM call.
+
+    disable_thinking: ask reasoning-capable servers (vLLM/Qwen) to skip the
+    chain of thought via chat_template_kwargs. Reasoning models otherwise
+    spend the whole output budget in `reasoning` and return content=None /
+    truncated JSON (observed 2026-12-08 on vLLM qwen38-27b). Servers that
+    don't understand the kwarg are retried once without it.
 
     Returns {index:int -> (article_type, topics:list)} or {"error": msg}.
     Tolerant to truncated JSON: salvages per-row regex matches.
     """
+    global _THINKING_SUPPORTED
     numbered = "\n".join(f"{i}: {t}" for i, (_, t) in enumerate(papers))
     prompt = PROMPT_STRING if schema == "string" else PROMPT_DETAILED
     # output budget: ~17 tok/paper (string) or ~50 tok/paper (detailed) + headroom
     per_paper = 20 if schema == "string" else 60
     max_tokens = min(per_paper * len(papers) + 300, max_tokens_cap)
+    kwargs = {"model": llm_model,
+              "messages": [
+                  {"role": "system", "content": prompt},
+                  {"role": "user", "content": numbered},
+              ],
+              "temperature": 0.0,
+              "max_tokens": max_tokens}
     try:
-        resp = client.chat.completions.create(
-            model=llm_model,
-            messages=[
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": numbered},
-            ],
-            temperature=0.0,
-            max_tokens=max_tokens,
-        )
-        content = resp.choices[0].message.content.strip()
+        if disable_thinking and _THINKING_SUPPORTED:
+            try:
+                resp = client.chat.completions.create(
+                    **kwargs,
+                    extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+            except Exception as e:
+                msg = str(e).lower()
+                if any(s in msg for s in ("chat_template_kwargs", "unexpected",
+                                          "extra", "400", "bad request")):
+                    _THINKING_SUPPORTED = False
+                    resp = client.chat.completions.create(**kwargs)
+                else:
+                    raise
+        else:
+            resp = client.chat.completions.create(**kwargs)
+        content = (resp.choices[0].message.content or "").strip()
+        if not content:
+            return {"error": "empty content (reasoning model consumed the "
+                             "token budget — retry with --thinking off)"}
         parsed = _extract_json_obj(content)
         out = {}
         if parsed is None:
@@ -212,6 +241,12 @@ def load_done(path):
         return done
     with open(path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
+            # ERROR rows are written so failures are auditable; "?" is what a
+            # salvage writes when the model produced no valid entry. Neither
+            # may count as classified, or a transient outage/per-batch
+            # salvage miss permanently skips those papers (2026-12-08).
+            if (row.get("article_type") or "").strip().upper() in ("", "?", "ERROR"):
+                continue
             done.add(row["source"])
     return done
 
@@ -290,6 +325,10 @@ def main():
     ap.add_argument("--schema", choices=["string", "detailed"], default="string",
                     help="string = fast compact output (default, ~3x faster); "
                          "detailed = legacy 3-5 keyword arrays")
+    ap.add_argument("--thinking", choices=["off", "on"], default="off",
+                    help="reasoning models: 'off' (default) disables the chain "
+                         "of thought via chat_template_kwargs so the token "
+                         "budget goes to JSON output; 'on' leaves it enabled")
     ap.add_argument("--domain-topics", help="comma-separated seed topics for your domain")
     args = ap.parse_args()
 
@@ -342,9 +381,12 @@ def main():
     def run_one(batch):
         """One LLM call with a single retry on failure."""
         papers_text = [(p[0], p[1]) for p in batch]
-        got = classify_batch(papers_text, client, llm_model, schema=args.schema)
+        disable = getattr(args, "thinking", "off") == "off"
+        got = classify_batch(papers_text, client, llm_model, schema=args.schema,
+                             disable_thinking=disable)
         if "error" in got and len(batch) > 1:
-            got = classify_batch(papers_text, client, llm_model, schema=args.schema)
+            got = classify_batch(papers_text, client, llm_model, schema=args.schema,
+                                 disable_thinking=disable)
         return got
 
     with open(args.resume, "a", newline="", encoding="utf-8") as fh:

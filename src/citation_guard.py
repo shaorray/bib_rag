@@ -33,6 +33,7 @@ import re
 import json
 import math
 import hashlib
+import unicodedata
 from collections import Counter
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -246,6 +247,12 @@ _SOURCES_HEADER_RE = re.compile(
     r"^[#>\*\s-]*sources?\b[^a-z]*$", re.I | re.M)
 _SOURCE_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])?\s*(.+?)\s*$")
 
+# A guard report appended after the Sources section. These lines are not
+# citations: counted as source lines they were re-bulleted into rebuilt
+# sections ("<!-- citation_guard: ... -->" as a listed source) and reached
+# the claim ledger and the citation-accuracy metric as bogus entries.
+_HTML_COMMENT_RE = re.compile(r"^\s*<!--.*?-->\s*$", re.S)
+
 # Matches "Parent ID: <id>" blocks the tools emit, or bare parent ids.
 _PARENT_ID_HINT_RE = re.compile(r"Parent ID:\s*(\S.+?)\s*$", re.M)
 
@@ -255,7 +262,8 @@ def split_answer_sources(answer: str) -> Tuple[str, List[str], str]:
 
     The Sources section is everything from the last 'Sources' header to EOF
     (orchestrator prompt mandates it be the final section). If no header is
-    found, returns (answer, [], '').
+    found, returns (answer, [], ''). HTML comments (guard reports) inside the
+    section are not source lines.
     """
     matches = list(_SOURCES_HEADER_RE.finditer(answer))
     if not matches:
@@ -266,6 +274,8 @@ def split_answer_sources(answer: str) -> Tuple[str, List[str], str]:
     src_block = answer[m.end():]
     lines = []
     for raw in src_block.splitlines():
+        if _HTML_COMMENT_RE.match(raw):
+            continue
         line = _SOURCE_LINE_RE.match(raw)
         if line and line.group(1).strip():
             lines.append(line.group(1).strip())
@@ -288,7 +298,8 @@ def resolve_source_lines(source_lines: List[str],
          (parent_id format: '<source>#<section>#<hash>' — answers usually
          cite by filename, not by full parent_id)
       3. line contains 'Parent ID: X'
-      4. fuzzy title match against parent_meta titles (token Jaccard >= 0.6)
+      4. fuzzy title match against parent_meta titles: token Jaccard >= 0.6,
+         OR the line containing >= 60% of a title's (>=3) tokens
     Returns list of (line, parent_id_or_None).
     """
     # Pre-index: source-filename → set of parent_ids
@@ -345,10 +356,22 @@ def resolve_source_lines(source_lines: List[str],
                 cand = m.group(1).strip().strip('*_')
                 if cand in known_parent_ids:
                     pid = cand
-        # Strategy 4: fuzzy title match
+        # Strategy 4: fuzzy title match. Two measures, either suffices:
+        #   j — symmetric token Jaccard (a description that reads like the
+        #       title), the original rule;
+        #   c — title-side containment: the share of the TITLE's tokens that
+        #       appear in the line. A model that composes a file name from the
+        #       paper's metadata writes 'Janes et al. - 2011 - <exact title>.md':
+        #       every title token is there, but the added author, year, "et",
+        #       "al" and "md" pull the Jaccard under threshold (measured 0.583
+        #       for a real answer) and a CORRECT citation was dropped as
+        #       unverifiable — and, when it happened to every line, the whole
+        #       answer was sent back as uncitable. Containment is unaffected
+        #       by such additions; it needs ≥3 title tokens so that a two-word
+        #       title cannot be "contained" in an unrelated line.
         if pid is None:
             line_toks = set(_tokens(line))
-            best, best_j = None, 0.0
+            best, best_score = None, 0.0
             for k, meta in parent_meta.items():
                 title = meta.get("title", "")
                 if not title:
@@ -356,10 +379,14 @@ def resolve_source_lines(source_lines: List[str],
                 t_toks = set(_tokens(title))
                 if not t_toks:
                     continue
-                j = len(line_toks & t_toks) / max(1, len(line_toks | t_toks))
-                if j > best_j:
-                    best, best_j = k, j
-            if best is not None and best_j >= 0.6:
+                inter = len(line_toks & t_toks)
+                j = inter / max(1, len(line_toks | t_toks))
+                c = (inter / len(t_toks)
+                     if len(t_toks) >= 3 and _canon_enabled() else 0.0)
+                score = max(j, c)
+                if score > best_score:
+                    best, best_score = k, score
+            if best is not None and best_score >= 0.6:
                 pid = best
         resolved.append((line, pid))
     return resolved
@@ -608,6 +635,67 @@ def enforce_answer_side_hygiene(answer: str,
     return answer, report
 
 
+# ---------------------------------------------------------------------------
+# Sources-line canonicalization
+# ---------------------------------------------------------------------------
+
+# A Sources line that ENDS in a file extension is a file reference.
+_FILE_EXT_END_RE = re.compile(r"\.(?:md|pdf|txt|docx|doc)\s*$", re.I)
+
+
+def _canon_enabled() -> bool:
+    """Title-containment resolution + canonical/deduplicated Sources lines.
+    Env CITATION_CANON=0 restores the Jaccard-only match and the model's own
+    source spellings (A/B switch)."""
+    return os.environ.get("CITATION_CANON", "1") != "0"
+
+
+def canonical_source_line(line: str, pid: str) -> Tuple[str, bool]:
+    """Make a RESOLVED Sources line carry the paper's real file name.
+
+    The retrieval tools print each paper's `Source:` exactly as it is stored
+    (e.g. '22144690.md'); the prompts then ask for "the unique file names".
+    Models nonetheless compose Zotero-style names from the title and year they
+    see next to it ('Janes et al. - 2011 - Eph receptor function is modulated
+    by ... .md'). No such file exists, so the reader cannot open it, and it
+    sits beside the real name as a second citation of the same paper. The
+    line still resolves to a retrieved parent here — the guard already matched
+    it by title — so the paper is known even though the name is invented.
+
+    Returns (line, rewritten):
+      - the real name is already in the line → unchanged;
+      - the line is a file reference to some other name → replaced by the
+        real name (an invented path is never worth keeping);
+      - the line describes the paper without a file name (author, year,
+        title) → the real name is appended in parentheses, description kept.
+    """
+    if not pid:
+        return line, False
+    src = pid.split("#", 1)[0] or pid
+    if not src or src.lower() in line.lower():
+        return line, False
+    if _FILE_EXT_END_RE.search(line):
+        return src, True
+    return f"{line} ({src})", True
+
+
+def _paper_key(pid: str, parent_meta: Dict[str, dict]) -> str:
+    """Identity of the PAPER behind a parent: its normalized title when the
+    parent store carries one, otherwise its file name.
+
+    One line per file name is not one line per paper. A library can hold the
+    same paper under several real names — eph_rag keeps 152 papers as both a
+    PMID stem ('22144690.md') and an author-year-title — and retrieval returns
+    the copies as separate documents, so an answer listed the paper twice
+    under two names that both exist. Titles identify the paper; a title too
+    short to be distinctive falls back to the file name.
+    """
+    title = (parent_meta.get(pid) or {}).get("title") or ""
+    key = " ".join(re.sub(r"[^a-z0-9]+", " ",
+                          unicodedata.normalize("NFKD", title).lower()).split())
+    return "t:" + key if len(key) >= 12 else "s:" + (pid.split("#", 1)[0] or pid)
+
+
 
 # ---------------------------------------------------------------------------
 # Main entry: enforce the guard on a finished answer
@@ -627,13 +715,16 @@ def enforce_citation_guard(answer: str,
       2. Parse the Sources section into lines.
       3. Resolve each line to a parent_id (whitelist membership check).
       4. Drop lines that resolve to nothing (unverifiable → hallucination risk).
-      5. Lexical spot-check: for lines with a resolved parent, verify the
+      5. Canonicalize each surviving line to the paper's real file name and
+         keep one line per paper (canonical_source_line).
+      6. Lexical spot-check: for lines with a resolved parent, verify the
          answer's body shares lexical support with the parent text. Failures
          are annotated, not silently kept.
-      6. Rewrite the Sources section; append a guard report.
+      7. Rewrite the Sources section; append a guard report.
 
     Returns (guarded_answer, report_dict).
-    report keys: kept, dropped, annotated, dropped_lines, notes
+    report keys: kept, dropped, annotated, canonicalized, merged,
+                 dropped_lines, notes
     """
     known = parent_ids_from_keys(retrieval_keys)
     if tool_messages:
@@ -653,6 +744,13 @@ def enforce_citation_guard(answer: str,
     resolved = resolve_source_lines(source_lines, known, parent_meta)
 
     kept_lines: List[str] = []
+    # One line per PAPER. Two lines that resolve to the same paper — the same
+    # file, or two files that are copies of one paper — are one citation
+    # written twice.
+    seen_sources: Set[str] = set()
+    canon = _canon_enabled()
+    report["canonicalized"] = 0
+    report["merged"] = 0
     # Body sentences for lexical support (top informative sentences only).
     body_sentences = [s for s in re.split(r"(?<=[.!?])\s+", body) if len(s) > 40]
 
@@ -661,6 +759,14 @@ def enforce_citation_guard(answer: str,
             report["dropped"] += 1
             report["dropped_lines"].append(line[:120])
             continue
+        if canon:
+            line, rewritten = canonical_source_line(line, pid)
+            report["canonicalized"] += int(rewritten)
+            paper = _paper_key(pid, parent_meta)
+            if paper in seen_sources:
+                report["merged"] += 1
+                continue
+            seen_sources.add(paper)
         # Lexical support vs the cited parent's text
         ptext = load_parent_text(pid)
         if not ptext:

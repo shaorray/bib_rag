@@ -7,6 +7,12 @@ Pipeline:
   2. Copy markdown to papers directory (bib_rag's source dir)
   3. Index each markdown via src/index_single_paper.py (llama-server embedding)
   4. Verify with a quick query
+  5. Postprocess (Step 3b): audit each new paper's metadata → backfill missing
+     pmid/pmcid from NCBI idconv (by DOI) → Crossref-backfill missing/damaged
+     fields (repair_meta.py, fill-only) → push into chroma
+     (sync_chroma_meta.py) → classify article_type + topic tags
+     (classify_papers.py) → apply them (apply_tags.py). All idempotent;
+     failures degrade to warnings (indexing is already complete).
 
 Usage:
   python3 -B add_papers.py /path/to/paper.pdf
@@ -17,6 +23,8 @@ Usage:
 Prerequisites:
   - llama-server embedding endpoint on port 8081 (bge-m3)
   - pymupdf4llm installed (pip install pymupdf4llm)
+  - postprocess: network for Crossref (skipped silently when offline) and the
+    classify LLM endpoint (LLM_URL / local :5015) for classification
 
 Options:
   --skip-extract    Skip PDF→MD extraction (use if markdown already exists)
@@ -29,10 +37,16 @@ Options:
   --tree            Also build a PageIndex-style tree index per PDF (vectorless
                     long-doc retrieval; see src/tree_index.py)
   --tree-mode       flash (default) | standard — tree build mode
+  --no-postprocess  Skip Step 3b entirely (metadata backfill + classification)
+  --no-classify     Keep metadata audit/backfill, skip article_type/topics
+  --tags-csv        Classification CSV to resume/apply (default:
+                    <library>/outputs/paper_lib_tags.csv)
 """
 
 import os
+import re
 import sys
+import json
 import shutil
 import argparse
 import subprocess
@@ -63,11 +77,321 @@ from index_single_paper import index_paper
 # so runs without --tree pay no import cost.
 TREE_INDEX_SCRIPT = CODE_ROOT / "src" / "tree_index.py"
 
+# Pre-ingest duplicate gate (stage 1b) — see src/ingest_dedup.py.
+# Runs between PDF→MD extraction and metadata enrichment so no Crossref/URL
+# lookups or embeddings are spent on papers the library already holds.
+
 # Metadata enrichment (Crossref/PubMed backfill of doi/pmid/title/journal/authors)
 # at add-time. Imported lazily in enrich_step() so --no-enrich runs never pay
 # the meta_audit import cost. See src/enrich_meta.py.
 ENRICH_ONLINE = True   # --no-enrich sets False
 ENRICH_NETWORK = True  # --enrich-offline sets False (regex-scan only)
+
+# Post-index postprocess (Step 3b, added 2026-12-08). After chunks exist:
+#   (a) audit each new source's metadata (parent_store is authoritative),
+#   (b) Crossref-backfill missing/damaged fields via scripts/metadata/
+#       repair_meta.py (fill-only; it targets only papers where
+#       needs_repair() is true) and push them into chroma chunks via
+#       scripts/metadata/sync_chroma_meta.py — only when repair changed
+#       something,
+#   (c) classify article_type + topic tags via scripts/classify_papers.py
+#       (--from-chroma resumes from the CSV, so only unclassified sources
+#       cost LLM calls) and apply them via scripts/metadata/apply_tags.py.
+# Every sub-step is idempotent and failure-tolerant: indexing is already
+# complete by then, so a down LLM/offline Crossref only warns.
+POSTPROCESS = True   # --no-postprocess sets False
+CLASSIFY = True      # --no-classify sets False
+DEFAULT_TAGS_CSV = Path(_CFG["outputs_dir"]) / "paper_lib_tags.csv"
+
+# NCBI identifier services: idconv (DOI/PMID → pmid+pmcid) and esearch (DOI →
+# pmid fallback when idconv's DOI index lags PubMed). The polite-pool email is
+# the same one meta_audit uses for Crossref.
+NCBI_IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
+NCBI_ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+NCBI_CONTACT = "bib-rag@example.com"
+
+_META_FIELDS = ("title", "authors", "year", "journal", "doi")
+
+
+def _sanitized_source(name: str) -> str:
+    """Same source→parent_store filename mapping used everywhere."""
+    return re.sub(r"[^\w\-]", "_", name)[:100]
+
+
+def _run_tool(script: Path, args: list, label: str, timeout: int = 1800) -> tuple:
+    """Run a toolkit script as a subprocess; print its tail. Never raises.
+
+    Returns (ok, combined_output) so callers can parse a summary line (e.g.
+    repair_meta's 'repaired: N') without re-implementing the tool.
+    """
+    cmd = [sys.executable, "-B", str(script)] + [str(a) for a in args]
+    print(f"\n   ▶ {label}: {script.name}" + (f" {' '.join(map(str, args))}" if args else ""))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"   ⚠️  {label} timed out ({timeout}s) — continuing")
+        return False, ""
+    except Exception as e:                      # missing file, bad interpreter…
+        print(f"   ⚠️  {label} failed to start ({type(e).__name__}: {e}) — continuing")
+        return False, ""
+    out = (proc.stdout or "") + (proc.stderr or "")
+    for line in out.strip().splitlines()[-10:]:
+        print(f"      {line}")
+    if proc.returncode != 0:
+        print(f"   ⚠️  {label} exited {proc.returncode} — continuing")
+        return False, out
+    return True, out
+
+
+def audit_sources(md_files: list) -> list:
+    """Report missing metadata for the given sources → [(name, [fields])].
+
+    Reads parent_store (authoritative after indexing) rather than the md, so
+    it also reflects enrichment writes that happened during ingest.
+    """
+    store = Path(_CFG["parent_store_dir"])
+    rows = []
+    for md in md_files:
+        p = store / f"{_sanitized_source(md.name)}.json"
+        meta = {}
+        try:
+            chunks = json.loads(p.read_text(encoding="utf-8"))
+            if chunks and isinstance(chunks[0], dict):
+                meta = chunks[0].get("meta") or {}
+        except Exception:
+            pass
+        missing = [k for k in _META_FIELDS if not str(meta.get(k) or "").strip()]
+        if not str(meta.get("pmid") or "").strip():
+            missing.append("pmid")
+        rows.append((md.name, missing))
+    return rows
+
+
+def _write_titles_csv(out_path: Path) -> int:
+    """Export source→(title, year) from chroma.sqlite3 for classification.
+
+    Equivalent to `classify_papers --from-chroma` (which reads title+year
+    from chunk metadata) but as one SQL pivot instead of a ~788k-chunk
+    collection scroll — seconds instead of minutes.
+    """
+    import csv
+    import sqlite3
+    con = sqlite3.connect(f"file:{_CFG['chroma_sqlite']}?mode=ro", uri=True)
+    try:
+        rows = con.execute("""
+            WITH s AS (SELECT id, string_value AS source
+                       FROM embedding_metadata WHERE key='source'),
+                 t AS (SELECT id, string_value AS title
+                       FROM embedding_metadata WHERE key='title'),
+                 y AS (SELECT id, string_value AS year
+                       FROM embedding_metadata WHERE key='year')
+            SELECT s.source, COALESCE(t.title,''), COALESCE(y.year,'')
+            FROM s LEFT JOIN t USING(id) LEFT JOIN y USING(id)
+            GROUP BY s.source ORDER BY s.source
+        """).fetchall()
+    finally:
+        con.close()
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["source", "title", "year"])
+        w.writerows(rows)
+    return len(rows)
+
+
+def _unclassified_sources(titles_csv: Path, tags_csv: Path) -> list:
+    """Sources present in the library but not yet successfully classified."""
+    import csv
+    done = set()
+    if tags_csv.exists():
+        with open(tags_csv, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                at = (row.get("article_type") or "").strip().upper()
+                if at not in ("", "?", "ERROR"):
+                    done.add(row.get("source", ""))
+    out = []
+    with open(titles_csv, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            s = row.get("source", "")
+            if s and s not in done:
+                out.append(s)
+    return out
+
+
+def backfill_ids_step(md_files: list, timeout: int = 10) -> int:
+    """Fill missing pmid/pmcid for the given sources via NCBI idconv (by DOI).
+
+    repair_meta.py deliberately does NOT fill pmid/pmcid (its fix list is
+    title/authors/year/journal/doi), so a paper whose registry record lacks
+    them stays without IDs — and those are dedup keys (doctor C5c) and join
+    keys for the citation graph. Written to parent_store, the md
+    front-matter (re-index source) and directly into chroma for those
+    sources only, so the expensive full sync stays reserved for
+    repair_meta repairs.
+
+    Returns the number of sources changed. Network failure only warns.
+    """
+    import requests
+    store = Path(_CFG["parent_store_dir"])
+    changed = []          # [(source, updates)]
+    for md in md_files:
+        p = store / f"{_sanitized_source(md.name)}.json"
+        try:
+            chunks = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not (chunks and isinstance(chunks[0], dict)):
+            continue
+        meta = dict(chunks[0].get("meta") or {})
+        doi = (meta.get("doi") or "").strip()
+        need = [k for k in ("pmid", "pmcid")
+                if not str(meta.get(k) or "").strip()]
+        if not doi or not need:
+            continue
+        try:
+            r = requests.get(NCBI_IDCONV_URL, params={
+                "ids": doi, "format": "json",
+                "tool": "bibrag", "email": NCBI_CONTACT}, timeout=timeout)
+            rec = (r.json().get("records") or [{}])[0]
+        except Exception as e:
+            print(f"   ⚠️  id lookup failed for {md.name}: {type(e).__name__}")
+            rec = {}
+        found = {k: str(rec.get(k) or "").strip() for k in ("pmid", "pmcid")}
+        if "pmid" in need and not found["pmid"]:
+            # idconv's DOI index lags PubMed (its "Identifier not found in
+            # PMC" also fires for PubMed-only articles) — ask esearch.
+            try:
+                r = requests.get(NCBI_ESEARCH_URL, params={
+                    "db": "pubmed", "retmode": "json",
+                    "term": f"{doi}[doi]"}, timeout=timeout)
+                ids = (r.json().get("esearchresult") or {}).get("idlist") or []
+                if ids:
+                    found["pmid"] = str(ids[0])
+            except Exception as e:
+                print(f"   ⚠️  pmid esearch failed for {md.name}: {type(e).__name__}")
+        if "pmcid" in need and not found["pmcid"] and found["pmid"]:
+            try:      # pmcid via pmid (only when the article is in PMC)
+                r = requests.get(NCBI_IDCONV_URL, params={
+                    "ids": found["pmid"], "format": "json",
+                    "tool": "bibrag", "email": NCBI_CONTACT}, timeout=timeout)
+                rec2 = (r.json().get("records") or [{}])[0]
+                if str(rec2.get("pmcid") or "").strip():
+                    found["pmcid"] = str(rec2["pmcid"]).strip()
+            except Exception:
+                pass
+        updates = {k: found[k] for k in need if found[k]}
+        if not updates:
+            continue
+        for ch in chunks:
+            m = ch.get("meta")
+            if isinstance(m, dict):
+                m.update(updates)
+        tmp = str(p) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(chunks, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        try:      # keep the md front-matter in sync for later re-indexing
+            from enrich_meta import upsert_frontmatter
+            upsert_frontmatter(md, {**meta, **updates})
+        except Exception:
+            pass
+        changed.append((chunks[0].get("source") or md.name, updates))
+        print(f"   ✓ {md.name[:55]}: "
+              + ", ".join(f"{k}={v}" for k, v in updates.items()))
+
+    if changed:
+        try:      # push into chroma for just these sources (small)
+            import chromadb
+            col = chromadb.PersistentClient(
+                path=_CFG["chroma_path"]).get_collection(_CFG["collection_name"])
+            for src, updates in changed:
+                r = col.get(where={"source": src}, include=["metadatas"])
+                if not r["ids"]:
+                    continue
+                col.update(ids=r["ids"],
+                           metadatas=[{**m, **updates} for m in r["metadatas"]])
+        except Exception as e:
+            print(f"   ⚠️  chroma id update failed ({type(e).__name__}: {e}) "
+                  "— run scripts/metadata/sync_chroma_meta.py")
+    return len(changed)
+
+
+def postprocess_step(md_files: list, classify: bool = True,
+                     tags_csv: Path | None = None) -> None:
+    """Step 3b — audit → id backfill → Crossref repair → sync → classify."""
+    if not md_files:
+        return
+    print(f"\n{'─'*70}")
+    print("Step 3b: Metadata audit → backfill → classification")
+    print(f"{'─'*70}")
+
+    # (a) audit the new sources (local, instant)
+    rows = audit_sources(md_files)
+    incomplete = [(n, m) for n, m in rows if m]
+    print(f"   metadata audit: {len(rows) - len(incomplete)}/{len(rows)} complete")
+    for name, missing in incomplete:
+        print(f"     ⚠️  {name[:58]} missing: {', '.join(missing)}")
+
+    # (b) identifier backfill (pmid/pmcid by DOI) — repair_meta does not do
+    #     these; writes parent_store + md + chroma for the new sources only
+    n_ids = backfill_ids_step(md_files)
+    if n_ids:
+        print(f"   identifier backfill: {n_ids} source(s) gained pmid/pmcid")
+
+    # (c) Crossref-backed fill — only when a new paper still lacks a biblio
+    #     field after the identifier backfill. repair_meta is library-wide and
+    #     some records can never satisfy needs_repair() (preprints without a
+    #     journal), so running it on every ingest buys nothing; periodic
+    #     library-wide repair belongs to doctor / backfill_all.
+    biblio_gaps = [(n, [k for k in m if k in _META_FIELDS])
+                   for n, m in audit_sources(md_files)]
+    biblio_gaps = [(n, m) for n, m in biblio_gaps if m]
+    if biblio_gaps:
+        for name, missing in biblio_gaps:
+            print(f"     ⚠️  {name[:58]} still missing: {', '.join(missing)}")
+        repair_script = CODE_ROOT / "scripts" / "metadata" / "repair_meta.py"
+        ok, out = _run_tool(repair_script, [], "metadata backfill (Crossref)")
+        m = re.search(r"repaired:\s*(\d+)", out)
+        n_repaired = int(m.group(1)) if m else 0
+        if n_repaired:
+            _run_tool(CODE_ROOT / "scripts" / "metadata" / "sync_chroma_meta.py",
+                      [], "chroma metadata sync")
+        else:
+            print("   (nothing needed repair — chroma sync skipped)")
+    else:
+        print("   (new papers' biblio fields complete — Crossref repair skipped;"
+              " run scripts/metadata/repair_meta.py for library-wide cleanup)")
+
+    # (d) article_type + topic classification (resumable CSV: only
+    #     unclassified sources cost LLM calls), then apply tags to chroma.
+    #     The input is exported from chroma.sqlite3 and tags are applied
+    #     only to the sources just classified, so both steps stay
+    #     incremental instead of scanning all chunks.
+    if not classify:
+        print("   ⏭️  classification skipped (--no-classify)")
+        return
+    tags_csv = Path(tags_csv or DEFAULT_TAGS_CSV)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="bib_rag_classify_") as td:
+        titles_csv = Path(td) / "titles.csv"
+        n_sources = _write_titles_csv(titles_csv)
+        todo = _unclassified_sources(titles_csv, tags_csv)
+        print(f"   classification input: {n_sources} sources, {len(todo)} unclassified")
+        if not todo:
+            print("   (everything already classified — nothing to do)")
+            return
+        ok, _ = _run_tool(CODE_ROOT / "scripts" / "classify_papers.py",
+                          ["--titles-csv", titles_csv, "--resume", tags_csv],
+                          "classification (article_type + topics)")
+        if not ok:
+            print("   ⚠️  classification failed (LLM endpoint down?) — tags not applied")
+            return
+        src_file = Path(td) / "sources.txt"
+        src_file.write_text("\n".join(sorted(todo)) + "\n", encoding="utf-8")
+        _run_tool(CODE_ROOT / "scripts" / "metadata" / "apply_tags.py",
+                  ["--csv", tags_csv, "--sources", src_file],
+                  "apply tags → chroma (incremental)")
+
 
 def enrich_step(md_files: list, online: bool = True) -> dict:
     """Fill missing metadata (DOI/PMID/...) in each md via Crossref/PubMed.
@@ -269,6 +593,71 @@ def tree_step(pdfs: list[Path], mode: str = "flash") -> dict:
     return results
 
 
+def dedup_step(md_files: list, args) -> list:
+    """Stage 1b: drop markdown files whose paper is already in the library.
+
+    Signals (filename → DOI → PMID/PMCID → title), all zero-LLM and offline,
+    implemented in src/ingest_dedup.py. A file is dropped when ANY signal hits.
+
+    Files extracted in this run have no front-matter identifiers yet (enrichment
+    runs after this stage), so their DOI/title signals come from whatever the
+    PDF markdown itself carries (H1 title + inline DOI/PMID). Papers dropped
+    here as duplicates are reported, never silently discarded.
+
+    --force-duplicates  bypass the gate entirely (re-index on purpose)
+    --dedup-dry-run     report only, keep everything
+    --dedup-deep        also sweep chroma chunk metadata (slow on big libraries)
+    """
+    if args.force_duplicates:
+        print("\n⏭️  Duplicate check bypassed (--force-duplicates)")
+        return list(md_files)
+    if not md_files:
+        return []
+
+    print(f"\n{'─'*70}")
+    print("Step 1b: Duplicate check against the library")
+    print(f"{'─'*70}")
+    try:
+        from ingest_dedup import build_index, check_one
+    except ImportError as e:
+        print(f"   ⚠️  ingest_dedup unavailable ({e}) — continuing without dedup check")
+        return list(md_files)
+
+    cfg = get_config()
+    try:
+        ix = build_index(cfg, deep=args.dedup_deep)
+    except Exception as e:
+        print(f"   ⚠️  library index build failed ({e}) — continuing without dedup check")
+        return list(md_files)
+    print(f"   library: {cfg['kb_name']} — {len(ix.sources)} sources, "
+          f"{len(ix.dois)} DOIs, {len(ix.pmids)} PMIDs, {len(ix.titles)} titles")
+
+    survivors = []
+    dups = 0
+    for md in md_files:
+        try:
+            v = check_one(Path(md), ix)
+        except Exception as e:
+            print(f"   ⚠️  check failed for {Path(md).name} ({e}) — keeping")
+            survivors.append(md)
+            continue
+        if v.duplicate:
+            dups += 1
+            print(f"   ♻️  ALREADY IN LIBRARY: {Path(md).name}")
+            print(f"        matched by {v.matched_by} → {v.matched_source}")
+            if v.detail:
+                print(f"        {v.detail[:100]}")
+            if not args.dedup_dry_run:
+                continue
+        else:
+            print(f"   ✅ new: {Path(md).name}")
+        survivors.append(md)
+
+    print(f"\n   → {len(survivors)} to index, {dups} duplicate(s)"
+          + (" (dry-run: duplicates kept)" if args.dedup_dry_run and dups else ""))
+    return survivors
+
+
 def verify_query(query: str) -> bool:
     """Run a test query to verify new papers are searchable."""
     print(f"\n🔍 Verification query: \"{query}\"")
@@ -315,13 +704,29 @@ def main():
                              "(vectorless long-doc retrieval; see src/tree_index.py)")
     parser.add_argument("--tree-mode", choices=["flash", "standard"], default="flash",
                         help="Tree build mode (default: flash)")
+    parser.add_argument("--force-duplicates", action="store_true",
+                        help="Skip the pre-ingest duplicate check (re-index deliberately)")
+    parser.add_argument("--dedup-dry-run", action="store_true",
+                        help="Report duplicates but still index them")
+    parser.add_argument("--dedup-deep", action="store_true",
+                        help="Dedup: also sweep chroma chunk metadata (slow on big libraries)")
+    parser.add_argument("--no-postprocess", action="store_true",
+                        help="Skip Step 3b (metadata audit/backfill + classification)")
+    parser.add_argument("--no-classify", action="store_true",
+                        help="Keep Step 3b metadata audit/backfill, skip article_type/topics")
+    parser.add_argument("--tags-csv", default=str(DEFAULT_TAGS_CSV),
+                        help=f"classification CSV to resume/apply (default: {DEFAULT_TAGS_CSV})")
     args = parser.parse_args()
 
-    global ENRICH_ONLINE, ENRICH_NETWORK
+    global ENRICH_ONLINE, ENRICH_NETWORK, POSTPROCESS, CLASSIFY
     if args.no_enrich:
         ENRICH_ONLINE = False
     if args.enrich_offline:
         ENRICH_ONLINE, ENRICH_NETWORK = True, False
+    if args.no_postprocess:
+        POSTPROCESS = False
+    if args.no_classify:
+        CLASSIFY = False
 
     papers_dir = Path(args.papers_dir)
     papers_dir.mkdir(parents=True, exist_ok=True)
@@ -380,9 +785,14 @@ def main():
 
     print(f"\n📊 Summary: {total_new} new, {total_skip} already indexed")
 
+    # ---- Step 1b: Duplicate check (before enrichment/indexing) ----
+    md_to_index = dedup_step(md_files_added + md_files_skipped, args)
+    if not md_to_index:
+        print("\n✅ All candidate papers are already in the library — nothing to do.")
+        return
+
     # ---- Step 2a: Metadata enrichment (before indexing) ----
-    # All new + skipped markdown files (skipped = already extracted MD)
-    md_to_index = md_files_added + md_files_skipped
+    # md_to_index = dedup survivors (renamed duplicates removed in step 1b)
     meta_map: dict = {}
     if ENRICH_ONLINE:
         print(f"\n{'─'*70}")
@@ -409,6 +819,11 @@ def main():
         print("Step 2b: Building tree indexes (PageIndex mode)")
         print(f"{'─'*70}")
         tree_step(pdfs, mode=args.tree_mode)
+
+    # ---- Step 3b: Metadata audit/backfill + classification ----
+    if POSTPROCESS:
+        postprocess_step(md_to_index, classify=CLASSIFY,
+                         tags_csv=Path(args.tags_csv))
 
     # ---- Step 4: Verify ----
     if args.verify:
