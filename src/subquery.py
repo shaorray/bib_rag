@@ -170,6 +170,20 @@ def expand_query(query: str, n: Optional[int] = None,
         n=n + 1,  # the model's first query is usually the original restated
         today=__import__("datetime").date.today().isoformat(),
     )
+    # SUBQUERY_KW_FILE (default unset = off): a register-organized domain
+    # vocabulary appended to the prompt so the expansion re-colors variants
+    # with THIS corpus's canonical terminology (CONTEXT.md glossary terms,
+    # anti-pattern corrections) — small local models cannot recall this
+    # lexicon from parametric memory. A/B numbers (if any) live in
+    # references/pool-gate-eval-2026-12-03.md. Fail-soft: unreadable file
+    # → plain prompt.
+    kw_file = os.environ.get("SUBQUERY_KW_FILE")
+    if kw_file:
+        try:
+            with open(kw_file, encoding="utf-8") as f:
+                prompt += "\n\n" + f.read()
+        except Exception:
+            pass
     try:
         resp = requests.post(
             f"{url}/chat/completions",

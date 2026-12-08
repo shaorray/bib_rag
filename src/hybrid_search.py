@@ -37,6 +37,7 @@ import json
 import math
 import sqlite3
 import hashlib
+import unicodedata
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -106,6 +107,59 @@ _META_N_AUTHORS = 5
 _AUTHOR_SPLIT = re.compile(r"[;,]")
 
 
+# Tags-in-fingerprint (2026-12-03 A/B): classify_papers topics appended to
+# the lexical fingerprint — a query's words can then match a paper's LABELS
+# even when body vocabulary misses (the synonym-tier coverage gap). Env
+# META_TAGS_FILE points at the classify CSV (source,topics); unset/absent
+# file = tags OFF (zero behavior change).
+_TAGS_CACHE: Optional[Dict[str, str]] = None
+
+
+def _tags_key(source: str) -> str:
+    """Symmetric key: lower + strip .md/.json suffix. BOTH the CSV side and
+    the canon lookup side MUST go through this — an asymmetric pair (loader
+    strips the suffix, lookup does not) silently zeroes every hit."""
+    k = (source or "").rsplit("/", 1)[-1].strip().lower()
+    for suf in (".md", ".json"):
+        if k.endswith(suf):
+            k = k[: -len(suf)]
+    return k
+
+
+def _meta_tags_map() -> Dict[str, str]:
+    """tags key → topics string, from env META_TAGS_FILE."""
+    global _TAGS_CACHE
+    if _TAGS_CACHE is not None:
+        return _TAGS_CACHE
+    import csv as _csv
+    path = os.environ.get("META_TAGS_FILE")
+    out: Dict[str, str] = {}
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                for row in _csv.DictReader(f):
+                    src = (row.get("source") or "").strip()
+                    topics = (row.get("topics") or "").strip()
+                    if not src or not topics:
+                        continue
+                    # classify_papers writes topics as a JSON list
+                    # (["a", "b"]) — parse and join; raw fallback keeps the
+                    # feature alive on hand-edited CSVs.
+                    import json as _json
+                    try:
+                        topics = " ".join(t for t in _json.loads(topics)
+                                          if isinstance(t, str))
+                    except Exception:
+                        pass
+                    if not topics:
+                        continue
+                    out[_tags_key(src)] = topics
+        except Exception:
+            out = {}
+    _TAGS_CACHE = out
+    return out
+
+
 def _author_tokens(authors: str) -> str:
     """'Paulson,Alicia F.; Fang,Xiang; ...' → 'paulson alicia fang xiang' ...
 
@@ -142,6 +196,89 @@ def _join_meta_text(meta: Dict[str, str]) -> str:
     if meta.get("year"):
         parts.append(str(meta["year"]))
     return " ".join(parts)[:2000]
+
+
+# -- metadata-channel query shaping ------------------------------------------
+#
+# Entity queries describe a paper in prose: "Liang et al. 2024 Nature
+# Communications PROST spatial transcriptomics", "the 2018 Nature paper on
+# X". The words that make that readable ("et", "al", "paper", "on", ...)
+# never occur in a title/author/journal/year fingerprint, so AND-ing the raw
+# query against meta_text fails on exactly the phrasing the channel exists to
+# serve (measured on the eph_rag gold set: the strict AND missed every entity
+# query that contained "et al"). These words are dropped before matching.
+_META_FILLER = frozenset(
+    "a an and are as at by et al for from in of on or paper study the to with"
+    .split())
+
+
+def _fold(term: str) -> str:
+    """Lowercase + strip diacritics, mirroring the index tokenizer
+    (unicode61 remove_diacritics 2) so 'Żylicz' matches 'zylicz'."""
+    t = unicodedata.normalize("NFKD", term)
+    return "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+
+
+def _meta_terms(match_q: str) -> List[str]:
+    """Informative terms of a metadata query, in order, de-duplicated.
+
+    Hyphenated tokens arrive quoted from _fts_escape ("ephrin-B2"); the
+    quotes are dropped and the token is split on its punctuation, which is
+    how unicode61 tokenizes the fingerprint anyway.
+    """
+    out, seen = [], set()
+    for tok in re.split(r"[^\w]+", (match_q or "").replace('"', " ")):
+        t = _fold(tok.strip("_"))
+        if len(t) < 2 or t in _META_FILLER or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
+
+
+def _meta_tokens(fingerprint: str) -> set:
+    return {_fold(tok) for tok in re.split(r"[^\w]+", fingerprint or "") if tok.strip("_")}
+
+
+def _meta_coverage(terms: List[str], fingerprint: str) -> float:
+    """Share of `terms` that occur in a source's metadata fingerprint."""
+    if not terms:
+        return 0.0
+    toks = _meta_tokens(fingerprint)
+    return sum(1 for t in terms if t in toks) / len(terms)
+
+
+# A publication year, as written in a query that names a paper.
+_YEAR_RE = re.compile(r"\b(?:1[89]\d{2}|20\d{2})\b")
+
+
+def _entity_cue(query: str) -> bool:
+    """True when a query NAMES a paper rather than asking a topic: it carries a
+    publication year or an author list ("et al"). That is what makes a
+    partial match against a paper's title/authors/journal/year meaningful."""
+    q = query or ""
+    return bool(_YEAR_RE.search(q)) or "et al" in q.lower()
+
+
+def _meta_or_coverage() -> float:
+    """Minimum term coverage for a supplement (OR-pass) metadata hit.
+
+    0 disables the supplement pass (strict AND only — the behavior before
+    the fallback existed)."""
+    try:
+        return float(os.environ.get("META_OR_COVERAGE", "0.5"))
+    except ValueError:
+        return 0.5
+
+
+def _meta_term_sources() -> int:
+    """Distinct papers a single-term metadata probe may return before it
+    stops. Bounds the probe's cost; a term that is too common to be
+    distinctive overflows it and is simply of no use for the supplement."""
+    try:
+        return max(1, int(os.environ.get("META_TERM_SOURCES", "64")))
+    except ValueError:
+        return 64
 
 
 _FM_FIELD = {
@@ -420,6 +557,13 @@ class HybridIndex:
         # child carries no source at all (defensive; not observed in eph_rag).
         canon = (children[0].get("source") if children else "") or source
         meta_text = self._meta_text_for_source(source, children)
+        # Tags appended AFTER the base fingerprint (see _meta_tags_map). The
+        # [:2000] cap keeps the base fingerprint intact; tags ride the tail.
+        # Lookup uses the SAME _tags_key as the loader (asymmetric keys
+        # silently zero the feature — measured 2026-12-03).
+        _tags = _meta_tags_map().get(_tags_key(canon or ""))
+        if _tags:
+            meta_text = (meta_text + " " + _tags)[:2000]
         c = self.conn
         # Delete under BOTH spellings: rows written before this fix use the
         # stem, so a re-index must clear the stale copy too. Without this a
@@ -518,26 +662,120 @@ class HybridIndex:
         source. GROUP BY source collapses to one hit per source; the
         carrier chunk (parent 0 = title/front-matter region) is read from
         the fts_meta side table — O(1) per hit, no parent_store re-chunk.
-        """
+
+        Two passes (strict, then supplement):
+
+          1. STRICT — every informative term of the query must appear in
+             the source's fingerprint. Filler words are dropped first
+             (see _META_FILLER): the raw query is AND-ed term by term, and
+             an entity query's filler ("Liang et al. 2024 Nature
+             Communications PROST ...") never occurs in a title/author/
+             journal/year fingerprint, so the raw AND could only miss on
+             exactly the phrasing the channel exists to serve.
+          2. SUPPLEMENT — when the strict pass returns fewer than `limit`
+             sources AND the query names a paper (_entity_cue: a year or
+             "et al"), term-by-term probes fill the remaining slots with
+             sources carrying at least META_OR_COVERAGE of the informative
+             terms (most coverage first). Journal abbreviations ("J Cell
+             Biol" vs "Journal of Cell Biology") and number mismatches
+             ("ephrin" vs "ephrins") make a strict all-terms match impossible
+             for many otherwise unambiguous entity queries. Supplement hits
+             carry `meta_coverage` < 1.0 so callers can tell them from strict.
+    """
         c = self.conn
-        sql = ("SELECT f.source, m.rep_parent_id, m.rep_section, m.rep_text, "
-               "       f.meta_text "
-               "FROM child_fts f JOIN fts_meta m ON f.source = m.source "
-               "WHERE meta_text MATCH ?")
-        params: list = [match_q]
-        if where_source:
-            sql += " AND f.source = ?"
-            params.append(where_source)
-        # MIN(bm25(...)) is illegal (FTS5 aux functions can't nest inside
-        # aggregates); MIN(rank) does the same job — `rank` IS the bm25
-        # ordering (fts5 rank = -bm25 by default; more negative = better).
-        sql += " GROUP BY f.source ORDER BY MIN(rank) LIMIT ?"
-        # All rows of one source share one meta_text, so their bm25 ties —
-        # MIN(bm25) is the GROUP BY tiebreak, not a per-chunk ranking.
-        params.append(int(limit))
-        rows = c.execute(sql, params).fetchall()
+
+        def _run(match_expr: str, n: int) -> List[tuple]:
+            sql = ("SELECT f.source, m.rep_parent_id, m.rep_section, m.rep_text, "
+                   "       f.meta_text "
+                   "FROM child_fts f JOIN fts_meta m ON f.source = m.source "
+                   "WHERE meta_text MATCH ?")
+            params: list = [match_expr]
+            if where_source:
+                sql += " AND f.source = ?"
+                params.append(where_source)
+            # MIN(bm25(...)) is illegal (FTS5 aux functions can't nest inside
+            # aggregates); MIN(rank) does the same job — `rank` IS the bm25
+            # ordering (fts5 rank = -bm25 by default; more negative = better).
+            sql += " GROUP BY f.source ORDER BY MIN(rank) LIMIT ?"
+            # All rows of one source share one meta_text, so their bm25 ties —
+            # MIN(bm25) is the GROUP BY tiebreak, not a per-chunk ranking.
+            params.append(int(n))
+            return c.execute(sql, params).fetchall()
+
+        def _rows_by_source(rows):
+            return {r[0]: r for r in rows}
+
+        # Pass 1 — strict AND over the informative terms.
+        # META_FALLBACK=0 restores the single raw AND that this channel used
+        # before the fallback existed (A/B switch for the gold-set eval).
+        fallback = os.environ.get("META_FALLBACK", "1") != "0"
+        terms = _meta_terms(match_q) if fallback else []
+        rows: List[tuple] = []
+        try:
+            if terms:
+                rows = _run(" ".join(terms), limit)
+            if not rows:
+                rows = _run(match_q, limit)
+        except sqlite3.OperationalError:
+            rows = []
+        picked = _rows_by_source(rows)
+
+        # Pass 2 — supplement with partial matches.
+        #
+        # Found TERM BY TERM, never as one OR query. An OR over meta_text
+        # touches every chunk row of every paper matching any term (all rows
+        # of a source carry the same fingerprint), and FTS5 must score them all
+        # before it can group: 0.6-2.5 s per query on the 795k-row eph_rag
+        # index, against ~0.01 s without. A single-term probe stops after
+        # _META_TERM_SOURCES distinct papers, so it is cheap whatever the term,
+        # and a paper identifiable by its metadata necessarily contains at
+        # least one of the query's rarer terms. Candidates are then scored in
+        # Python on coverage alone; ties go alphabetically, so the result is
+        # deterministic.
+        #
+        # Only when the query NAMES a paper (_entity_cue). A topical question
+        # shares about half its words with several titles without any of them
+        # being its target, so for those queries the supplement only adds
+        # plausible-looking competitors: measured on the eph_rag gold set it
+        # cost natural-language questions 10 points of hit@1 (0.850 -> 0.750
+        # at paper level) while the strict pass above left them unchanged.
+        min_cov = _meta_or_coverage()
+        if terms and _entity_cue(match_q) and len(picked) < limit and min_cov > 0:
+            probe_cap = _meta_term_sources()
+            cand: Dict[str, str] = {}
+            for t in terms:
+                try:
+                    found = c.execute(
+                        "SELECT DISTINCT source, meta_text FROM child_fts "
+                        "WHERE meta_text MATCH ?" +
+                        (" AND source = ?" if where_source else "") +
+                        " LIMIT ?",
+                        (t, where_source, probe_cap) if where_source
+                        else (t, probe_cap)).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                for src, fp in found:
+                    if src not in picked and src not in cand:
+                        cand[src] = fp
+            scored = []
+            for src, fp in cand.items():
+                cov = _meta_coverage(terms, fp)
+                if cov >= min_cov:
+                    scored.append((cov, src, fp))
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            for cov, src, fp in scored:
+                if len(picked) >= limit:
+                    break
+                rep = c.execute(
+                    "SELECT rep_parent_id, rep_section, rep_text FROM fts_meta "
+                    "WHERE source = ?", (src,)).fetchone()
+                picked[src] = ((src, rep[0], rep[1], rep[2], fp, cov)
+                               if rep else (src, None, "", "", fp, cov))
+
         out: List[dict] = []
-        for src, pid, sec, text, fp in rows:
+        for src, r in picked.items():
+            cov = r[5] if len(r) > 5 else 1.0
+            pid, sec, text, fp = r[1], r[2], r[3], r[4]
             if not text:
                 # Pre-rep-column index (v2 fts_meta): fall back to the source's
                 # first FTS row as carrier so the hit isn't lost.
@@ -556,6 +794,7 @@ class HybridIndex:
             out.append({"parent_id": pid or src, "source": src,
                         "section": sec or "", "text": text or "",
                         "bm25": 0.0, "meta_hit": True,
+                        "meta_coverage": round(cov, 3),
                         "meta_fingerprint": fp or ""})
         return out
 
@@ -778,8 +1017,17 @@ class HybridIndex:
         """
         if self.indexed_sources() == 0:
             return vector_results[:top_k]
-        bm = self.bm25_search(query, limit=top_k * 3, where_source=where_source)
-        vec = vector_results[:top_k * 3]
+        # POOL_MULT (default 3 = 2026-08-31 production): the lexical pool and
+        # the dense slice scale with the fused-pool multiplier. Deep-pool
+        # evidence (Ragwalla 2026-11-07, EnterpriseRAG-Bench 512K docs):
+        # gold documents sit in the top-50-per-channel far more often than in
+        # the shallow head — a reranker can only promote what it reads.
+        # The dense FETCH stays tight (agent_tools ablation: limit*3 dense
+        # diluted the chunk-frequency signal); this knob only widens the
+        # lexical funnel and the fused pool the cross-encoder reads.
+        mult = max(1, int(os.environ.get("POOL_MULT", "3")))
+        bm = self.bm25_search(query, limit=top_k * mult, where_source=where_source)
+        vec = vector_results[:top_k * mult]
         meta: Optional[List[dict]] = None
         try:
             latin_q, _runs = _split_latin_cjk(query)
@@ -905,6 +1153,105 @@ def _strip_meta_fingerprint(entry: dict) -> dict:
     return out
 
 
+def _rerank_fuse_weight() -> float:
+    """Weight of the RRF-consensus term in fuse_rerank_rrf for a TOPICAL query.
+    Default 0: the consensus did not help those queries on the eph_rag gold
+    set at any weight tried (0.25, 0.5, 1.0), so they keep the cross-encoder's
+    own order."""
+    try:
+        return float(os.environ.get("RERANK_FUSE", "0"))
+    except ValueError:
+        return 0.0
+
+
+def _rerank_fuse_entity_weight() -> float:
+    """The same weight for a query that names a paper, where the consensus is
+    the reliable signal (see fuse_rerank_rrf). Defaults to a co-equal judge.
+    0 disables the fusion for those queries."""
+    try:
+        return float(os.environ.get("RERANK_FUSE_ENTITY", "1.0"))
+    except ValueError:
+        return 1.0
+
+
+def fuse_rerank_rrf(fused: List[dict], w_rrf: Optional[float] = None,
+                    k: Optional[int] = None,
+                    entity: Optional[bool] = None) -> List[dict]:
+    """Second-stage RRF: one ranking that honours both the cross-encoder and
+    the multi-channel fusion consensus.
+
+    score = 1/(k + rerank_rank) + w_rrf / (k + rrf_rank)
+
+    Each term is a full rank list of its own, so neither signal can be
+    overridden outright. How much the consensus counts depends on what kind of
+    query it is, because the two signals fail on opposite kinds:
+
+      - a query that NAMES a paper (entity: a year, "et al") is answered by
+        bibliographic agreement — dense, keyword and metadata channels all
+        find the paper — while the cross-encoder cannot see the metadata at
+        all and scores its front matter low. Here the consensus is a co-equal
+        judge (RERANK_FUSE_ENTITY, default 1.0): on the eph_rag gold set the
+        cross-encoder alone demoted the consensus #1 on 22 of 120 queries.
+      - a topical query (everything else) is best judged by the cross-encoder,
+        which reads query and passage together and bridges vocabulary the
+        keyword channel cannot. Dense and keyword ranks are then weak and
+        AGREEING is not evidence of relevance: with equal weights they dragged
+        back down the papers the cross-encoder had rescued, costing the
+        paraphrase tier 7.5 points of hit@1, and the smaller weights tried
+        (0.25, 0.5) were no better. So topical queries are not fused at all
+        by default (RERANK_FUSE=0) and keep the cross-encoder's own order.
+
+    The rerank ranking is read off `rerank_score` (after the boost stages);
+    entries without a score — a pool shorter than the reranker's minimum, or a
+    reranker outage — take their list position, so the pool then ships in the
+    caller's fusion order, exactly as before. Ties break toward the fusion
+    rank. Returns copies; callers may keep sorting on `rerank_score`.
+    """
+    if not fused:
+        return fused
+    if w_rrf is None:
+        w = (_rerank_fuse_entity_weight() if entity else _rerank_fuse_weight())
+    else:
+        w = w_rrf
+    if w <= 0:
+        return fused
+    k = RRF_K if k is None else k
+
+    def _score_of(e: dict) -> float:
+        v = e.get("rerank_score")
+        return v if isinstance(v, (int, float)) else float("-inf")
+
+    # rerank rank: stable sort on score, list position breaks exact ties.
+    by_rerank = sorted(range(len(fused)), key=lambda i: (-_score_of(fused[i]), i))
+    rerank_rank = {i: r for r, i in enumerate(by_rerank, 1)}
+    rrf_rank = {i: int(e.get("rrf_rank") or i + 1) for i, e in enumerate(fused)}
+
+    def fuse(i: int) -> float:
+        return 1.0 / (k + rerank_rank[i]) + w / (k + rrf_rank[i])
+
+    out = []
+    for i in sorted(range(len(fused)), key=lambda i: (-fuse(i), rrf_rank[i])):
+        e = dict(fused[i])
+        e["rerank_rank"] = rerank_rank[i]
+        e["fuse_score"] = round(fuse(i), 6)
+        out.append(e)
+    return out
+
+
+def _nudge_toward_better(score: float, frac: float) -> float:
+    """Move a reranker logit `frac` of its own magnitude toward "better".
+
+    The cross-encoder returns logits of either sign (on the eph_rag gold set
+    the top-12 held 181 negative and 165 positive scores). Multiplying by
+    (1 + frac), as the citation boost used to, raises a positive score but
+    LOWERS a negative one — so the "boost" penalised roughly half of the
+    neighbours it was meant to favour. Growing the magnitude of a positive
+    score and shrinking that of a negative one is a nudge toward better in
+    both cases: s * (1 + frac) for s > 0, s * (1 - frac) for s < 0.
+    """
+    return score * (1.0 + frac) if score > 0 else score * (1.0 - frac)
+
+
 def apply_post_fusion(query, fused, limit):
     """Rerank → citation-graph boost → per-source diversity cap.
 
@@ -912,23 +1259,32 @@ def apply_post_fusion(query, fused, limit):
     each stage is env-switchable and fails soft; the cap does the final
     cut to `limit` (rerank must NOT cut first — backfill would restore
     the duplicates the cap removes).
+
+    The incoming list is the caller's fusion order (HybridIndex.search →
+    rrf_fuse; a similarity order on fallback). Record each entry's rank here,
+    once, while that invariant holds: the boost stages below re-sort the list,
+    and the rank fusion at 2c needs the ORIGINAL position.
     """
+    for i, e in enumerate(fused, 1):
+        e.setdefault("rrf_rank", i)
+
     # 1) Cross-encoder rerank (bge-reranker-v2-m3 via /v1/rerank)
     #
-    #    RERANK input hygiene (2026-10-30): a metadata-channel entry carries
-    #    a carrier text of the form "<title>. <authors> <journal> <year>. 
-    #    <body>". The cross-encoder is trained on (query, passage) pairs, not
-    #    on bibliographic headers, so feeding it the fingerprint depresses
-    #    the score of exactly the entries the metadata channel exists to
-    #    surface. Measured on eph_rag self-retrieval: the RRF #1 hit
-    #    (rrf=0.948 vs 0.014 for the runner-up — a 68x consensus lead) was
-    #    demoted to #2 by the reranker, whose scores differed by only 1.4x.
-    #    Fusion evidence was thrown away; that is the "rerank destroys
-    #    recall" failure mode.
+    #    RERANK input and metadata carriers. A metadata-channel entry carries
+    #    "<title>. <authors> <journal> <year>. <body>". From 2026-10-30 that
+    #    header was stripped before reranking (RERANK_STRIP_FINGERPRINT=1),
+    #    on one self-retrieval observation: a header makes a passage look
+    #    like a bibliography entry, and an RRF #1 with a 68x consensus lead
+    #    was demoted to #2.
     #
-    #    Fix: rerank sees the fingerprint stripped when the entry also has
-    #    the un-prefixed body, and the RRF rank is preserved so callers can
-    #    still fuse the two signals (see RERANK_FUSE).
+    #    Measured against the eph_rag gold set (120 queries), stripping costs
+    #    more than it saves: with the header kept, 7 queries gain and none
+    #    lose (hit@1 0.533 -> 0.583 at paper level). A query that names a
+    #    paper ("Janes 2011 J Cell Biol ...") is answered by the header — the
+    #    cross-encoder can only see that the paper is the one being named if
+    #    the name, year and journal are in the text it reads. So the header
+    #    is kept (default "0"); RERANK_STRIP_FINGERPRINT=1 restores the strip.
+    #    The RRF rank is preserved either way (stamped above).
     if os.environ.get("RERANK", "1") != "0":
         try:
             try:
@@ -937,15 +1293,15 @@ def apply_post_fusion(query, fused, limit):
                 from reranker import rerank_results
 
             rerank_input = fused
-            if os.environ.get("RERANK_STRIP_FINGERPRINT", "1") != "0":
+            if os.environ.get("RERANK_STRIP_FINGERPRINT", "0") == "1":
                 rerank_input = [_strip_meta_fingerprint(e) for e in fused]
 
-            before_rank = {id(e): i for i, e in enumerate(fused, 1)}
+            # rrf_rank was stamped at the top of apply_post_fusion; it rides
+            # into the copies rerank_results returns. (An id()-keyed lookup
+            # on the OUTPUT used to re-attach it and could never match — the
+            # rank was None on 922/922 entries of the eph_rag gold trace —
+            # leaving the fusion stage below with nothing to fuse.)
             fused = rerank_results(query, rerank_input)
-            # Re-attach the pre-rerank position so a later fusion stage can
-            # weight consensus against cross-encoder opinion.
-            for e in fused:
-                e.setdefault("rrf_rank", before_rank.get(id(e)))
         except Exception:
             warn_post_fusion("rerank stage skipped")
 
@@ -974,9 +1330,9 @@ def apply_post_fusion(query, fused, limit):
                     for e in fused:
                         d = nbr.get(e.get("source", ""))
                         if d:
-                            e["rerank_score"] = (
-                                e.get("rerank_score") or 0.0) * (
-                                1.05 if d == "cited-by" else 1.03)
+                            e["rerank_score"] = _nudge_toward_better(
+                                e.get("rerank_score") or 0.0,
+                                0.05 if d == "cited-by" else 0.03)
                     fused.sort(key=lambda x: -(x.get("rerank_score") or 0.0))
         except Exception:
             warn_post_fusion("citation-boost stage skipped")
@@ -994,6 +1350,22 @@ def apply_post_fusion(query, fused, limit):
             provenance_boost(fused)
         except Exception:
             warn_post_fusion("provenance-boost stage skipped")
+
+    # 2c) Rank fusion: cross-encoder rank + multi-channel RRF rank.
+    #     The two signals fail differently. The cross-encoder judges ONE
+    #     chunk against the query and is not reproducible near ties (bge-reranker
+    #     on this server returns scores that shift by ~0.04 between identical
+    #     calls and with batch composition), so on its own it decides
+    #     near-equal candidates by floating-point noise. RRF is deterministic
+    #     and encodes agreement between the dense, BM25 and metadata channels,
+    #     but is coarse. Ordering by rerank score alone threw that agreement
+    #     away; see fuse_rerank_rrf. Env: RERANK_FUSE (topical queries) and
+    #     RERANK_FUSE_ENTITY (queries naming a paper) give the weight of the
+    #     RRF term; "0" restores rerank-score-only order.
+    try:
+        fused = fuse_rerank_rrf(fused, entity=_entity_cue(query))
+    except Exception:
+        warn_post_fusion("rank-fusion stage skipped")
 
     # 3) Per-source diversity cap (env RAG_SOURCE_CAP, default 2): walk the
     #    reranked pool keeping at most CAP entries per source until limit
@@ -1017,7 +1389,70 @@ def apply_post_fusion(query, fused, limit):
         fused = kept
     except Exception:
         warn_post_fusion("source-cap stage skipped")
+
+    # 4) Calibrated relevance gate (env CAL_GATE, default off). Cuts final
+    #    entries whose CALIBRATED relevance probability — read off the
+    #    cross-encoder's rerank_score via an isotonic curve fitted on the
+    #    eph_rag gold set (scripts/eval_gate_cal.py --fit) — falls below
+    #    CAL_GATE_PROB (default 0.5). A pool whose every entry is below the
+    #    bar returns EMPTY, turning the caller's NO_RELEVANT_CHUNKS path
+    #    into a calibrated abstention. Safety invariants: entries WITHOUT a
+    #    rerank_score (rerank skipped/outage) are NEVER gated, and a missing
+    #    curve file disables the gate (fail-open, not fail-empty).
+    if os.environ.get("CAL_GATE", "0") == "1":
+        try:
+            gate = _load_cal_gate()
+            if gate is not None:
+                p_min = float(os.environ.get("CAL_GATE_PROB", "0.5"))
+                scored = [e for e in fused if e.get("rerank_score") is not None]
+                # Only gate when the pool is actually scored; unscored → keep.
+                if scored:
+                    fused = [e for e in fused
+                             if e.get("rerank_score") is None
+                             or _gate_prob(gate, e["rerank_score"]) >= p_min]
+        except Exception:
+            warn_post_fusion("calibrated-gate stage skipped")
     return fused
+
+
+_CAL_GATE_CACHE: Optional[dict] = None
+
+
+def _load_cal_gate() -> Optional[dict]:
+    """Load the fitted isotonic curve (knots) once per process."""
+    global _CAL_GATE_CACHE
+    if _CAL_GATE_CACHE is not None:
+        return _CAL_GATE_CACHE or None
+    import json as _json
+    path = os.environ.get(
+        "CAL_GATE_CURVE",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "data", "cal_curve.json"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            _CAL_GATE_CACHE = _json.load(f)
+    except Exception:
+        _CAL_GATE_CACHE = {}  # absent → gate disabled (fail-open)
+    return _CAL_GATE_CACHE or None
+
+
+def _gate_prob(gate: dict, score: float) -> float:
+    """Piecewise-constant isotonic lookup on the fitted knots.
+
+    The curve stores per-observation (score, fitted-p) pairs from PAVA;
+    a query score takes the fitted value of the LARGEST observed score
+    <= it (right-continuous step), clamped at both ends.
+    """
+    xs, ys = gate.get("scores", []), gate.get("probs", [])
+    if not xs:
+        return 1.0  # degenerate curve → never gate this entry
+    import bisect
+    i = bisect.bisect_right(xs, score) - 1
+    if i < 0:
+        return ys[0]
+    if i >= len(ys):
+        return ys[-1]
+    return ys[i]
 
 
 _POST_FUSION_WARNED = set()

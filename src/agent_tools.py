@@ -59,7 +59,15 @@ def _is_local_llm() -> bool:
     try:  # package mode
         from .agent_nodes import is_local_llm
     except ImportError:  # flat (loose-script) mode
-        from agent_nodes import is_local_llm
+        try:
+            from agent_nodes import is_local_llm
+        except ImportError:
+            # agent_nodes is package-only (it uses relative imports), so a
+            # flat import of agent_tools — `python src/agent_tools.py`, or a
+            # test that puts src/ on sys.path — can never reach it. Default to
+            # the wide-window (non-local) budget tier rather than crash at
+            # import time, which used to take the whole module down.
+            return False
     return is_local_llm()
 
 
@@ -262,13 +270,16 @@ class ToolFactory:
             vector_entries = self._vector_entries(results)
 
             # Hybrid fusion (BM25 + RRF) when enabled. The fused pool is
-            # limit*3: fusion ranks cheaply, the cross-encoder below does
-            # the precise ordering — rerank needs candidates to cut.
+            # limit*POOL_MULT: fusion ranks cheaply, the cross-encoder below
+            # does the precise ordering — rerank needs candidates to cut.
+            # POOL_MULT (default 3) mirrors HybridIndex.search so the funnel
+            # widens end-to-end in one A/B (see that method for evidence).
             if os.environ.get("HYBRID_SEARCH", "1") != "0":
                 try:
                     from .hybrid_search import HybridIndex
+                    _pm = max(1, int(os.environ.get("POOL_MULT", "3")))
                     fused = HybridIndex().search(query, vector_entries,
-                                                 top_k=limit * 3)
+                                                 top_k=limit * _pm)
                 except Exception:
                     fused = vector_entries  # BM25 unavailable → dense-only
             else:

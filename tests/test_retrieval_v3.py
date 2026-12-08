@@ -13,6 +13,13 @@ Stages tested in isolation, then the full chain:
   T8  integration: full production path on real queries (eph library)
 
 Run:  /usr/bin/python3 tests/test_retrieval_v3.py
+      (or under pytest: the T1-T7 stage checks run on the throwaway fixture
+      at import and test_retrieval_v3_stage_checks reports their verdict; T8
+      needs the real library and services, so it runs standalone only.)
+
+This module is imported by pytest alongside every other test, so whatever it
+does to the process environment is undone before T8 (see _restore_env): a
+leaked BIB_RAG_ROOT would silently point later tests at this fixture.
 """
 import os
 import sys
@@ -22,6 +29,19 @@ import tempfile
 
 # -- test isolation: point the library at a THROWAWAY mini-store --------------
 _TMP = tempfile.mkdtemp(prefix="v3test_lib_")
+_ENV_KEYS = ("BIB_RAG_ROOT", "BIB_RAG_KB_NAME", "BIB_RAG_HOME", "RERANK_URL")
+_ENV_SAVED = {k: os.environ.get(k) for k in _ENV_KEYS}
+
+
+def _restore_env():
+    """Put back every variable this module overrode."""
+    for k, v in _ENV_SAVED.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 os.environ["BIB_RAG_ROOT"] = _TMP  # env var wins over the registry
 os.environ.setdefault("HOME", "/home/rui")
 
@@ -96,11 +116,20 @@ check("cjk_text column present", "cjk_text" in cols)
 mcols = [r[1] for r in idx.conn.execute("PRAGMA table_info(fts_meta)")]
 check("rep_* columns present",
       {"rep_parent_id", "rep_section", "rep_text"} <= set(mcols))
-# domain trap: rows must be keyed by the STEM, not parent['source']
-stem0 = PAPERS[0][0][:24]
+# domain trap: rows are keyed by the CANONICAL source — the spelling the
+# children carry (children[0]["source"], byte-identical to ChromaDB's
+# `source`), NOT the parent_store file stem. Keying by the stem left 23% of
+# the eph_rag papers unjoinable by source (hybrid_search.upsert_source,
+# 2026-10-30). This check asserted the opposite until that fix.
+canon0 = PAPERS[0][0][:20]  # make_parent's "source" spelling
+stem0 = PAPERS[0][0][:24]   # file stem — must NOT be the indexed key
 row = idx.conn.execute(
-    "SELECT source FROM child_fts WHERE source = ?", (stem0,)).fetchone()
-check("child rows keyed by stem (not JSON source spelling)", row is not None)
+    "SELECT source FROM child_fts WHERE source = ?", (canon0,)).fetchone()
+check("child rows keyed by canonical source (not the file stem)", row is not None,
+      f"no row for {canon0!r}")
+check("file stem is not the indexed key",
+      idx.conn.execute("SELECT 1 FROM child_fts WHERE source = ?",
+                       (stem0,)).fetchone() is None)
 r = idx.conn.execute(
     "SELECT COUNT(*) FROM child_fts c JOIN fts_meta m ON c.source = m.source"
 ).fetchone()
@@ -120,7 +149,7 @@ check("no duplicate chunk entries", len(seen) == len(set(seen)))
 print("T3  _meta_hits entity channel")
 meta_hits = idx._meta_hits('Koolpe "2002"', limit=6)
 check("entity query hits the right source", len(meta_hits) >= 1 and
-      meta_hits[0]["source"] == stem0,
+      meta_hits[0]["source"] == canon0,
       f"got {[h['source'] for h in meta_hits]}")
 if meta_hits:
     check("carrier is enriched (meta fingerprint prefix)",
@@ -219,87 +248,104 @@ srcs = [e["source"] for e in capped2]
 check("diverse pool kept with cap=2",
       srcs == ["sX", "sX", "sY", "sZ", "sW", "sX"], f"got {srcs}")
 
-# -- T8: full-chain integration (REAL library) --------------------------------
-print("T8  integration — full production path on eph_rag")
-# BIB_RAG_ROOT (fixture) wins over everything — pop it so the real
-# <BIB_RAG_HOME>/<name> registry path resolves.
-os.environ.pop("BIB_RAG_ROOT", None)
-os.environ["BIB_RAG_HOME"] = "/Disk_bot/RAG"
-os.environ["BIB_RAG_KB_NAME"] = "eph_rag"
-for mod in ("kb_config", "hybrid_search", "agent_tools", "reranker",
-            "reference_graph", "library_config", "chunking"):
-    if mod in sys.modules:
-        importlib.reload(sys.modules[mod])
-from agent_tools import ToolFactory  # noqa: E402
-from hybrid_search import HybridIndex as RealIdx  # noqa: E402
+# The fixture stages are over: put the process environment back before any
+# later test in this session resolves a library (see module docstring).
+_restore_env()
 
-tf = ToolFactory()
-ridx = RealIdx()
-check("real FTS: meta_text populated sources > 2900",
-      ridx.conn.execute(
-          "SELECT COUNT(DISTINCT source) FROM child_fts "
-          "WHERE meta_text != ''").fetchone()[0] > 2900)
-# NOT EXISTS on a 554K-row FTS5 table is O(N²)-slow; LEFT JOIN over
-# GROUP BY aggregates is the O(N) equivalent (see the 2026-08-31
-# orphan diagnosis where this exact query timed out).
-orphans = ridx.conn.execute(
-    "SELECT COUNT(*) FROM fts_meta m LEFT JOIN "
-    "(SELECT source, COUNT(*) n FROM child_fts GROUP BY source) f "
-    "ON f.source = m.source WHERE f.n IS NULL").fetchone()[0]
-check("real FTS: zero orphan sources", orphans == 0)
 
-GOLD_CHECKS = [
-    ("Koolpe Pasquale 2002 J Biol Chem ephrin mimetic peptide",
-     "12351647_md"),
-    ("cell sorting boundary formation ephrin contact inhibition", None),
-    ("ephrin-B2 reverse signaling vascular development", None),
-]
-q, expect = GOLD_CHECKS[0]
-res = tf._vector_search(q, 6, None)
-entries = tf._vector_entries(res)
-fused_real = ridx.search(q, entries, top_k=18)
-rr = reranker.rerank_results(q, fused_real)
-check("Koolpe entity query: gold in top-6 after full fusion+rerank",
-      any(e["source"] == expect for e in rr[:6]),
-      f"top6={[e['source'][:20] for e in rr[:6]]}")
+def test_retrieval_v3_stage_checks():
+    """pytest entry point: T1-T7 ran at import against the throwaway fixture.
+    Their verdict lives in FAILURES; until this function existed the module
+    printed [FAIL] lines that pytest never saw."""
+    assert not FAILURES, FAILURES
 
-# production entry point (search_child_chunks formats output)
-out = tf.search_child_chunks(q, limit=6)
-check("search_child_chunks returns formatted text",
-      isinstance(out, str) and "--- RESULT" in out)
-check("search_child_chunks respects limit count",
-      out.count("--- RESULT") <= 6)
 
-# env kill-switches actually kill
-os.environ["RAG_SOURCE_CAP"] = "99"
-out2 = tf.search_child_chunks("EphB1 phosphorylation axon guidance", limit=6)
-del os.environ["RAG_SOURCE_CAP"]
-check("RAG_SOURCE_CAP=99 path still returns results", "--- RESULT" in out2)
+def _integration_real_library():
+    """T8-T10 on the real eph_rag library with the live embedding and rerank
+    services. Standalone only: slow, and meaningless without the services."""
+    print("T8  integration — full production path on eph_rag")
+    # BIB_RAG_ROOT (fixture) wins over everything — pop it so the real
+    # <BIB_RAG_HOME>/<name> registry path resolves.
+    os.environ.pop("BIB_RAG_ROOT", None)
+    os.environ["BIB_RAG_HOME"] = "/Disk_bot/RAG"
+    os.environ["BIB_RAG_KB_NAME"] = "eph_rag"
+    for mod in ("kb_config", "hybrid_search", "agent_tools", "reranker",
+                "reference_graph", "library_config", "chunking"):
+        if mod in sys.modules:
+            importlib.reload(sys.modules[mod])
+    from agent_tools import ToolFactory
+    from hybrid_search import HybridIndex as RealIdx
 
-# T9: broaden path must go through the SAME post-fusion pipeline
-# (regression: broaden used to bypass rerank/boost/cap entirely)
-print("T9  broaden path shares the post-fusion pipeline")
-import inspect  # noqa: E402
-src = inspect.getsource(type(tf).search_child_chunks)
-check("broaden retry calls _post_fusion",
-      "self._post_fusion" in src and src.count("self._post_fusion") >= 2,
-      "broaden branch must call _post_fusion on alt results too")
-check("first pass calls _post_fusion exactly once",
-      src.count("self._post_fusion(") == 2)
+    tf = ToolFactory()
+    ridx = RealIdx()
+    check("real FTS: meta_text populated sources > 2900",
+          ridx.conn.execute(
+              "SELECT COUNT(DISTINCT source) FROM child_fts "
+              "WHERE meta_text != ''").fetchone()[0] > 2900)
+    # NOT EXISTS on a 554K-row FTS5 table is O(N²)-slow; LEFT JOIN over
+    # GROUP BY aggregates is the O(N) equivalent (see the 2026-08-31
+    # orphan diagnosis where this exact query timed out).
+    orphans = ridx.conn.execute(
+        "SELECT COUNT(*) FROM fts_meta m LEFT JOIN "
+        "(SELECT source, COUNT(*) n FROM child_fts GROUP BY source) f "
+        "ON f.source = m.source WHERE f.n IS NULL").fetchone()[0]
+    check("real FTS: zero orphan sources", orphans == 0)
 
-# T10: rerank service health + latency budget
-print("T10 rerank service live check")
-t0 = time.time()
-probe = reranker.rerank_results("ephrin signaling", pool)
-dt = time.time() - t0
-check("rerank roundtrip < 30s", dt < 30, f"{dt:.1f}s")
-check("rerank output non-empty", len(probe) > 0)
+    GOLD_CHECKS = [
+        ("Koolpe Pasquale 2002 J Biol Chem ephrin mimetic peptide",
+         "12351647_md"),
+        ("cell sorting boundary formation ephrin contact inhibition", None),
+        ("ephrin-B2 reverse signaling vascular development", None),
+    ]
+    q, expect = GOLD_CHECKS[0]
+    res = tf._vector_search(q, 6, None)
+    entries = tf._vector_entries(res)
+    fused_real = ridx.search(q, entries, top_k=18)
+    rr = reranker.rerank_results(q, fused_real)
+    check("Koolpe entity query: gold in top-6 after full fusion+rerank",
+          any(e["source"] == expect for e in rr[:6]),
+          f"top6={[e['source'][:20] for e in rr[:6]]}")
 
-# -- summary ------------------------------------------------------------------
-print()
-if FAILURES:
-    print(f"✗ {len(FAILURES)} FAILURES:")
-    for name, detail in FAILURES:
-        print(f"  - {name}: {detail}")
-    sys.exit(1)
-print("✓ all checks passed")
+    # production entry point (search_child_chunks formats output)
+    out = tf.search_child_chunks(q, limit=6)
+    check("search_child_chunks returns formatted text",
+          isinstance(out, str) and "--- RESULT" in out)
+    check("search_child_chunks respects limit count",
+          out.count("--- RESULT") <= 6)
+
+    # env kill-switches actually kill
+    os.environ["RAG_SOURCE_CAP"] = "99"
+    out2 = tf.search_child_chunks("EphB1 phosphorylation axon guidance", limit=6)
+    del os.environ["RAG_SOURCE_CAP"]
+    check("RAG_SOURCE_CAP=99 path still returns results", "--- RESULT" in out2)
+
+    # T9: broaden path must go through the SAME post-fusion pipeline
+    # (regression: broaden used to bypass rerank/boost/cap entirely)
+    print("T9  broaden path shares the post-fusion pipeline")
+    import inspect
+    src = inspect.getsource(type(tf).search_child_chunks)
+    check("broaden retry calls _post_fusion",
+          "self._post_fusion" in src and src.count("self._post_fusion") >= 2,
+          "broaden branch must call _post_fusion on alt results too")
+    check("first pass calls _post_fusion exactly once",
+          src.count("self._post_fusion(") == 2)
+
+    # T10: rerank service health + latency budget
+    print("T10 rerank service live check")
+    t0 = time.time()
+    probe = reranker.rerank_results("ephrin signaling", pool)
+    dt = time.time() - t0
+    check("rerank roundtrip < 30s", dt < 30, f"{dt:.1f}s")
+    check("rerank output non-empty", len(probe) > 0)
+
+
+if __name__ == "__main__":
+    _integration_real_library()
+    # -- summary --------------------------------------------------------------
+    print()
+    if FAILURES:
+        print(f"✗ {len(FAILURES)} FAILURES:")
+        for name, detail in FAILURES:
+            print(f"  - {name}: {detail}")
+        sys.exit(1)
+    print("✓ all checks passed")

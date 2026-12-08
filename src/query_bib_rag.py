@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-bib_rag query tool - Simple semantic search for academic writing
-Uses llama-server bge-m3 (port 8081) + ChromaDB
+bib_rag query tool - hybrid retrieval for academic writing
+dense bge-m3 (port 8081) + ChromaDB, BM25 + metadata via the FTS index,
+RRF fusion and cross-encoder rerank (the same pipeline the agent uses)
 """
 
 import sys, requests, sqlite3, json, os
-from typing import List, Dict
+from typing import Dict, List, Optional
 
 # ─── Multi-KB config ─────────────────────────────────────────────────────
 # Supports BIB_RAG_ROOT env var and --kb flag for switching knowledge bases.
@@ -145,20 +146,24 @@ def embed_query(text: str) -> List[float]:
 
 def search(query: str, top_k: int = 5, expand: bool = True,
            distill: bool = True) -> List[Dict]:
-    """Semantic search in ChromaDB.
+    """Hybrid search in ChromaDB + the FTS index.
 
-    Results go through the shared v3 post-fusion pipeline
-    (hybrid_search.apply_post_fusion: cross-encoder rerank → citation-graph
-    boost → per-source diversity cap) — the SAME pipeline as the agentic
-    path, so both entry points serve identical quality. Pipeline stages
-    fail soft; on any failure the raw similarity order ships.
+    Candidate pool: dense bge-m3 hits (one query, or the union over the
+    LLM's sub-queries) widened by BM25 and the metadata channel and fused
+    with RRF — the SAME HybridIndex().search the agentic path uses — then
+    ranked by the shared v3 post-fusion pipeline (hybrid_search.apply_post_fusion:
+    cross-encoder rerank → boosts → per-source diversity cap). Both entry
+    points serve identical retrieval quality. Until 2026-12-04 this function
+    was dense-only: a paper named in the query ("Janes 2011 J Cell Biol …")
+    could not be found here while the agentic path found it. Pipeline stages
+    fail soft; on any failure the raw similarity order ships. Env kill-switch:
+    HYBRID_SEARCH=0 restores dense-only.
 
     Sub-query expansion (Khoj extract_questions mechanism, src/subquery.py):
     when enabled, ONE local-LLM call decomposes `query` into ≤N one-concept
-    retrieval queries; each is retrieved independently and the candidate
-    pools are merged before the shared post-fusion pipeline ranks them. This
-    is the dependency-light seam for the plain CLI (the agentic graph already
-    rewrites its own queries). Env kill-switch: SUBQUERY_EXPAND=0.
+    retrieval queries; their dense pools are unioned before fusion, so the
+    lexical and metadata channels still match the ORIGINAL query. Env
+    kill-switch: SUBQUERY_EXPAND=0.
     """
     # Query variants: original first, then LLM-decomposed sub-queries.
     # expand_query never raises and always returns the original on failure.
@@ -187,17 +192,21 @@ def search(query: str, top_k: int = 5, expand: bool = True,
     if len(queries) > 1:
         results = _merge_query_results(query, queries, results, pool_size)
 
-    entries = []
-    for r in results:
-        meta = r.get("metadata") or {}
-        entries.append({
-            "source": meta.get("source") or meta.get("title", "unknown"),
-            "section": meta.get("section", ""),
-            "text": r["text"],
-            "similarity": (1.0 / (1.0 + r["distance"])
-                           if r.get("distance") is not None else 0.0),
-            "_cli_ref": r,
-        })
+    entries = _to_entries(results)
+
+    # Hybrid fusion: BM25 + metadata channels, RRF-fused with the dense pool.
+    # The index lives in the library's data/ dir; missing or empty → the
+    # dense order ships unchanged.
+    if os.environ.get("HYBRID_SEARCH", "1") != "0":
+        try:
+            try:
+                from .hybrid_search import HybridIndex
+            except ImportError:
+                from hybrid_search import HybridIndex
+            entries = HybridIndex().search(query, entries, top_k=pool_size)
+        except Exception:
+            pass
+
     try:
         try:
             from .hybrid_search import apply_post_fusion
@@ -207,7 +216,9 @@ def search(query: str, top_k: int = 5, expand: bool = True,
         # restore CLI shape, surfacing rerank_score when present
         out = []
         for e in entries:
-            r = e["_cli_ref"]
+            r = e.get("_cli_ref") or _cli_ref_for_fts_hit(e)
+            if r is None:
+                continue
             if e.get("rerank_score") is not None:
                 r = dict(r)
                 r["rerank_score"] = e["rerank_score"]
@@ -236,6 +247,54 @@ def search(query: str, top_k: int = 5, expand: bool = True,
         except Exception:
             pass
     return out
+
+
+def _to_entries(results: List[Dict]) -> List[Dict]:
+    """CLI result dicts → pipeline entries (text + source + `_cli_ref`)."""
+    entries = []
+    for r in results:
+        meta = r.get("metadata") or {}
+        entries.append({
+            # parent_id is the identity rrf_fuse collapses on: without it
+            # every dense candidate fused into one slot and the pool was
+            # left to the lexical channels.
+            "parent_id": meta.get("parent_id", "unknown"),
+            "source": meta.get("source") or meta.get("title", "unknown"),
+            "section": meta.get("section", ""),
+            "text": r["text"],
+            "similarity": (1.0 / (1.0 + r["distance"])
+                           if r.get("distance") is not None else 0.0),
+            "_cli_ref": r,
+        })
+    return entries
+
+
+def _cli_ref_for_fts_hit(e: Dict) -> Optional[Dict]:
+    """CLI result dict for an entry that came from the FTS index (the BM25 or
+    metadata channel) rather than ChromaDB.
+
+    Those entries carry no `_cli_ref`; their paper's title/authors/year are
+    read from the parent store (the same overlay that
+    enrich_metadata_with_parent_fallback applies to dense hits). The
+    metadata channel's fingerprint is the display fallback when the parent
+    JSON cannot be loaded.
+    """
+    if not e.get("parent_id"):
+        return None
+    meta = {}
+    parent = _load_parent_with_fallback(e.get("parent_id", ""))
+    if parent:
+        p_meta = parent.get("meta") or {}
+        for k in ("key", "title", "authors", "year", "journal", "doi",
+                  "pmid", "pmcid", "source"):
+            if p_meta.get(k):
+                meta[k] = p_meta[k]
+    meta.setdefault("source", e.get("source", ""))
+    meta.setdefault("section", e.get("section", ""))
+    meta.setdefault("parent_id", e.get("parent_id", ""))
+    meta.setdefault("title", (e.get("meta_fingerprint") or e.get("text") or "")[:120])
+    return {"id": e.get("parent_id", ""), "text": e.get("text", ""),
+            "metadata": meta, "distance": None}
 
 
 def _merge_query_results(orig_query: str, queries: List[str],

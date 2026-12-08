@@ -2,9 +2,11 @@
 """
 eval_retrieval.py — source-level recall@k / MRR over the retrieval gold set.
 
-Mirrors the PRODUCTION retrieval path exactly (agent_tools.search_child_chunks
+Mirrors the PRODUCTION retrieval path (agent_tools.search_child_chunks
 minus formatting/broaden): _vector_search → _vector_entries →
-HybridIndex().search (RRF fusion). No LLM in the loop.
+HybridIndex().search (RRF fusion) → hybrid_search.apply_post_fusion (rerank,
+boosts, rank fusion, source cap), the last called directly so this eval
+cannot drift from production. Only SUBQUERY_EXPAND=1 puts an LLM in the loop.
 
 Usage:
     python3 scripts/eval_retrieval.py [--kb eph_rag] [--k 6] [--json out.json]
@@ -33,8 +35,16 @@ from kb_config import get_config, parse_kb_arg
 def _source_key(s: str) -> str:
     """Chroma `source` values and parent_store filenames live in two naming
     domains ('Hall et al. - 2024 - …' vs 'Hall_et_al__-_2024_-_…'). Fold both
-    through the SAME sanitize transform hybrid_search uses for lookups."""
-    return re.sub(r"[^\\w\\-]", "_", s or "")[:100]
+    through the SAME sanitize transform hybrid_search uses for lookups.
+
+    In a raw string the character class uses single backslashes: "not a
+    word character and not a hyphen". Doubling the backslashes instead
+    negates the literal characters backslash, 'w' and '-', so every
+    PMID-named paper folds to the same key ('20098718.md' and
+    '22144690.md' both become eleven underscores): any PMID-named hit then
+    scored as a hit for any PMID-named gold paper, inflating recall and MRR.
+    """
+    return re.sub(r"[^\w\-]", "_", s or "")[:100]
 
 
 def load_gold(path):
@@ -86,7 +96,8 @@ def main():
             entries = tf._vector_entries(res)
             if os.environ.get('HYBRID_SEARCH', '1') != '0':
                 try:
-                    return idx.search(q, entries, top_k=limit * 3)
+                    return idx.search(q, entries,
+                                      top_k=limit * int(os.environ.get('POOL_MULT', '3')))
                 except Exception:
                     return entries[:limit * 3]
             return entries[:limit * 3]
@@ -114,33 +125,16 @@ def main():
                     if prev is None or (e.get('rrf') or 0) > (prev.get('rrf') or 0):
                         merged[k] = e
             out = sorted(merged.values(), key=lambda e: -(e.get('rrf') or 0))
-        # rerank REORDERS the full fused pool (no cut — the cap below does
-        # the final cut); mirrors search_child_chunks
-        if os.environ.get('RERANK', '1') != '0':
-            try:
-                from reranker import rerank_results
-                out = rerank_results(query, out)
-            except Exception:
-                pass
-        # per-source diversity cap — mirrors search_child_chunks
+        # Post-fusion: call the PRODUCTION pipeline directly rather than
+        # re-implementing rerank + cap here. A hand-written copy once drifted
+        # from apply_post_fusion (it predated the rank-fusion stage, so a
+        # change there was invisible to this eval); one function, one path.
+        # apply_post_fusion does the final cut to `limit` itself.
         try:
-            cap = max(1, int(os.environ.get('RAG_SOURCE_CAP', '2')))
-            counts, kept, skipped = {}, [], []
-            for e in out:
-                s = e.get('source', '')
-                if len(kept) >= limit:
-                    break
-                if counts.get(s, 0) >= cap:
-                    skipped.append(e)
-                else:
-                    counts[s] = counts.get(s, 0) + 1
-                    kept.append(e)
-            if len(kept) < limit:
-                kept.extend(skipped[:limit - len(kept)])
-            out = kept
+            from hybrid_search import apply_post_fusion
+            return apply_post_fusion(query, out, limit)
         except Exception:
-            pass
-        return out
+            return out[:limit]
 
     per_q, tiers = [], {}
     t0 = time.time()
