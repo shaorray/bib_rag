@@ -20,7 +20,16 @@ import requests
 
 
 def _embed_url() -> str:
-    """Active library's embedding endpoint, via kb_config when available."""
+    """Embedding endpoint: env override > kb_config (toolkit default).
+
+    2026-12-14: env-first so the qwen3 migration (collections *_papers_qwen3,
+    embed service :5017) can be driven per-session via BIB_RAG_EMBED_URL
+    without editing shared code; the previous kb_config-first order made the
+    documented env-override tier (library_config._ENV_OVERRIDES) dead code.
+    """
+    env_url = os.environ.get("BIB_RAG_EMBED_URL")
+    if env_url:
+        return env_url
     try:
         try:
             from .kb_config import get_config
@@ -28,7 +37,7 @@ def _embed_url() -> str:
             from kb_config import get_config
         return get_config()["embed_url"]
     except Exception:
-        return os.environ.get("BIB_RAG_EMBED_URL", "http://localhost:8081/v1/embeddings")
+        return "http://localhost:8081/v1/embeddings"
 
 
 def embed_query(text: str, timeout: int = 30) -> Optional[List[float]]:
