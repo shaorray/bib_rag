@@ -252,40 +252,6 @@ def _crossref_title_search(title: str, year: str = "") -> Optional[Dict[str, str
     return None
 
 
-def _pubmed_pmid_for_doi(doi: str) -> Optional[str]:
-    """PMID for a DOI via PubMed esearch (title-free, exact)."""
-    try:
-        cl = _get_clients()
-        # PubmedClient.search is title-based; use its raw esearch instead:
-        import urllib.parse, urllib.request, xml.etree.ElementTree as ET
-        params = {
-            "db": "pubmed", "term": f"{doi}[DOI]",
-            "retmax": "1", "tool": "bib_rag_enrich", "email": "bib-rag@example.com",
-        }
-        url = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
-               + urllib.parse.urlencode(params))
-        cl["pubmed"]._throttle()
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=10) as r:
-            root = ET.parse(r).getroot()
-        ids = [e.text for e in root.findall(".//Id") if e and e.text]
-        return ids[0] if ids else None
-    except Exception:
-        return None
-
-
-def _pubmed_pmcid_for_pmid(pmid: str) -> Optional[str]:
-    """PMCID for a PMID via esummary (only called when a PMID is known)."""
-    try:
-        cl = _get_clients()
-        rec = cl["pubmed"].summary(pmid)
-        if rec and rec.get("pmcid"):
-            return rec["pmcid"]
-    except Exception:
-        pass
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Merge policy
 # ---------------------------------------------------------------------------

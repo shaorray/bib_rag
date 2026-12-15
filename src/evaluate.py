@@ -63,11 +63,21 @@ def baseline_answer(query, llm):
     client = chromadb.PersistentClient(path=_CFG["chroma_path"])
     coll = client.get_collection(_CFG["collection_name"])
     
-    # Get embedding from llama-server
+    # Get embedding from the configured embedding service
     import requests
+    try:
+        from src.service_probe import auth_headers
+    except ImportError:
+        try:
+            from service_probe import auth_headers
+        except ImportError:
+            def auth_headers(*_a, **_k):
+                return {}
     resp = requests.post(
-        "http://localhost:8081/v1/embeddings",
-        json={"input": query, "model": "bge-m3"},
+        _CFG["embed_url"],
+        headers={"Content-Type": "application/json",
+                 **auth_headers("BIB_RAG_EMBED_API_KEY")},
+        json={"input": query, "model": _CFG.get("embed_model", "bge-m3")},
         timeout=30
     )
     emb = resp.json()["data"][0]["embedding"]
@@ -175,12 +185,24 @@ def main():
         "Compare forward and reverse signaling in Eph-ephrin system",
     ]
     
+    # Resolve the same endpoint/model the agentic CLI uses (explicit env >
+    # library config.json > GPU guard). Disable thinking on local vLLM Qwen
+    # models; without it qwen4-35b leaks chain-of-thought into the answer.
+    try:
+        from src.llm_endpoint import resolve_llm
+    except ImportError:
+        from llm_endpoint import resolve_llm
+    llm_url, llm_model, _note = resolve_llm()
+    extra = {}
+    if (":5015" in llm_url or ":5016" in llm_url) and not llm_model.endswith(".gguf"):
+        extra = {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
     llm = ChatOpenAI(
-        base_url="http://localhost:5015/v1",
-        model="qwen3.6-35b",
-        api_key="not-needed",
+        base_url=llm_url,
+        model=llm_model,
+        api_key=os.environ.get("LLM_API_KEY", "not-needed"),
         temperature=0.1,
         max_tokens=4096,
+        model_kwargs=extra,
     )
     
     tools = create_tools()

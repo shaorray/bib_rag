@@ -121,10 +121,18 @@ def main(argv=None):
     cmd, args = argv[0], argv[1:]
 
     root = _code_root()
+    # Importing kb_config loads the private ~/.config/bib_rag/env file into
+    # os.environ (setdefault, never overriding shell vars), so API keys placed
+    # there are visible to every subcommand.
+    if str(root / "src") not in sys.path:
+        sys.path.insert(0, str(root / "src"))
+    try:
+        import kb_config  # noqa: F401,E402
+    except Exception:
+        pass
 
     if cmd == "config":
-        # import kb_config AFTER --kb was applied
-        sys.path.insert(0, str(root / "src"))
+        # kb_config was imported AFTER --kb was applied above
         from kb_config import print_config  # noqa: E402
         print_config()
         return 0

@@ -46,14 +46,17 @@ from typing import Dict, List, Optional
 import requests
 
 try:  # bib_rag-package-try
-    from .llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+    from .llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                               post_chat_completion as _post_chat)
 except ImportError:  # flat (loose-script mode)
     try:
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)
     except ImportError:  # src/ on sys.path directly (no package context)
         import os as _os, sys as _sys
         _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)
 
 
 SYSTEM_PROMPT = """You are a meticulous research scientist turning a structural clue from a \
@@ -171,11 +174,11 @@ def _parse_hypothesis(text: str) -> Optional[Dict]:
 def _call_llm(direction: Dict, context: str, timeout: int, max_tokens: int) -> Optional[str]:
     url, model = _llm_endpoint()
     try:
-        resp = requests.post(
+        resp = _post_chat(
             f"{url}/chat/completions",
             headers={"Content-Type": "application/json"},
-            json={
-                "model": model,
+            payload={
+                "model": model, "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": _build_message(direction, context)},

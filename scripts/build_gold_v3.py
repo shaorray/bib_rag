@@ -26,8 +26,9 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/Disk_bot/RAG/bib_rag/src")
-os.environ.setdefault("BIB_RAG_HOME", "/Disk_bot/RAG")
+_REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO / "src"))
+os.environ.setdefault("BIB_RAG_HOME", str(_REPO.parent))
 os.environ.setdefault("BIB_RAG_KB_NAME", "eph_rag")
 
 from kb_config import get_config  # noqa: E402

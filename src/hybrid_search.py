@@ -351,12 +351,6 @@ def _fts_escape(query: str) -> str:
     return re.sub(r"\s+", " ", q).strip()
 
 
-def fts_tokenize(text: str) -> str:
-    """Reuse citation_guard's tokenizer philosophy (word chars + hyphens).
-    FTS5 unicode61 tokenizer handles the rest; we only strip noise."""
-    return text
-
-
 class HybridIndex:
     """FTS5 index over child chunks, mirroring the ChromaDB child population."""
 
@@ -1329,11 +1323,18 @@ def apply_post_fusion(query, fused, limit):
                 if nbr:
                     for e in fused:
                         d = nbr.get(e.get("source", ""))
-                        if d:
+                        # Only nudge entries the reranker actually scored.
+                        # Fabricating 0.0 for an unscored entry made the
+                        # rank-fusion stage treat it as a real score and lift
+                        # it above genuinely unscored entries when rerank was
+                        # skipped/failed.
+                        if d and e.get("rerank_score") is not None:
                             e["rerank_score"] = _nudge_toward_better(
-                                e.get("rerank_score") or 0.0,
+                                e["rerank_score"],
                                 0.05 if d == "cited-by" else 0.03)
-                    fused.sort(key=lambda x: -(x.get("rerank_score") or 0.0))
+                    fused.sort(key=lambda x: -(
+                        x["rerank_score"] if x.get("rerank_score") is not None
+                        else float("-inf")))
         except Exception:
             warn_post_fusion("citation-boost stage skipped")
 

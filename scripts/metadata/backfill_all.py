@@ -81,11 +81,6 @@ def papers_needing_fix(limit=0):
     return out
 
 
-def norm_title(t):
-    import re
-    return re.sub(r"[^a-z0-9]+", "", (t or "").lower())[:80]
-
-
 # ── layer 0: BibTeX snapshot ───────────────────────────────────────────────
 
 def layer_bib(bib_path, candidates, dry_run):

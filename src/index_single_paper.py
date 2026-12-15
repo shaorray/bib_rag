@@ -25,10 +25,21 @@ CHROMA_DB_PATH = _CFG["chroma_path"]
 PARENT_STORE_DIR = _CFG["parent_store_dir"]
 METADATA_LOG = _CFG["metadata_log"]
 CHECKPOINT_FILE = _CFG["checkpoint_file"]
-EMBED_URL = _CFG["embed_url_raw"]
+# OpenAI-compatible endpoint first (llama-server, Ollama, vLLM, hosted APIs);
+# the legacy raw /embedding endpoint stays as a fallback for older llama.cpp.
+EMBED_URL = _CFG["embed_url"]
+EMBED_URL_RAW = _CFG["embed_url_raw"]
+EMBED_MODEL = _CFG.get("embed_model", "bge-m3")
+
+try:  # bib_rag-package-try
+    from .service_probe import (auth_headers as _embed_auth,
+                                extract_embedding as _extract_embedding)
+except ImportError:  # flat (loose-script mode)
+    from service_probe import (auth_headers as _embed_auth,
+                               extract_embedding as _extract_embedding)
 
 def embed_texts(texts, batch_size=16):
-    """Embed texts using llama-server endpoint, with retry on transient failures."""
+    """Embed texts using the configured endpoint, with retry on transient failures."""
     all_embeddings = []
     for i in range(0, len(texts), batch_size):
         batch = texts[i:i+batch_size]
@@ -36,7 +47,10 @@ def embed_texts(texts, batch_size=16):
         for text in batch:
             emb = _embed_one(text)
             if emb is None:
-                raise RuntimeError(f"embedding failed after retries for chunk {i}")
+                raise RuntimeError(
+                    f"embedding failed after retries for chunk {i} "
+                    f"(endpoint {EMBED_URL}, model {EMBED_MODEL}). "
+                    "Is the embedding service running? See AGENTS.md")
             batch_embeddings.append(emb)
         all_embeddings.extend(batch_embeddings)
         print(f"   Embedded {min(i+batch_size, len(texts))}/{len(texts)} chunks")
@@ -46,26 +60,45 @@ def embed_texts(texts, batch_size=16):
 def _embed_one(text, retries=3):
     """Embed a single text with retry + backoff. Returns embedding list or None.
 
-    bge-m3 (this llama-server build) fails on inputs beyond ~500 words / ~2500
-    chars (returns an empty embedding). Truncate long inputs to a safe length so
-    a single oversized chunk (e.g. a markdown table) doesn't fail the whole paper.
+    Tries the OpenAI-compatible `/v1/embeddings` contract first (works with
+    llama-server, Ollama, vLLM, OpenAI-compatible gateways), then falls back
+    to llama.cpp's legacy `/embedding` raw shape. Long inputs are truncated
+    because some embedding servers reject oversized chunks.
     """
     import time as _time
-    # bge-m3 truncates internally anyway; cap well under the observed failure point
     MAX_CHARS = 2000
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS]
+    headers = {"Content-Type": "application/json",
+               **_embed_auth("BIB_RAG_EMBED_API_KEY")}
     for attempt in range(retries):
+        # 1) OpenAI-compatible embeddings (preferred)
         try:
-            resp = requests.post(EMBED_URL, json={"content": text}, timeout=120)
+            resp = requests.post(
+                EMBED_URL,
+                headers=headers,
+                json={"input": text, "model": EMBED_MODEL},
+                timeout=120,
+            )
+            if getattr(resp, "status_code", 200) < 400:
+                emb = _extract_embedding(resp.json())
+                if emb:
+                    return emb
+        except Exception:
+            pass
+        # 2) legacy llama.cpp raw /embedding contract
+        try:
+            resp = requests.post(EMBED_URL_RAW, headers=headers,
+                                 json={"content": text}, timeout=120)
             data = resp.json()
-            # llama-server returns [{"index": 0, "embedding": [[...]]}]
-            emb = data[0]["embedding"]
-            if isinstance(emb, list) and emb and isinstance(emb[0], list):
-                return emb[0]
-            if isinstance(emb, list) and emb:
-                return emb
-            # empty embedding -> treat as failure, retry
+            if isinstance(data, list) and data:
+                first = data[0]
+                if isinstance(first, dict):
+                    emb = first.get("embedding")
+                    if isinstance(emb, list) and emb and isinstance(emb[0], list):
+                        return emb[0]
+                    if isinstance(emb, list) and emb:
+                        return emb
         except Exception:
             pass
         if attempt < retries - 1:
@@ -122,6 +155,7 @@ def index_paper(md_path, meta_override=None):
     # article. Refuse to index a document whose content clearly isn't the paper
     # its metadata claims. Controlled by BIB_RAG_CONTENT_GUARD (default: on).
     _guard_mode = os.environ.get('BIB_RAG_CONTENT_GUARD', 'on').lower()
+    _verdict = None
     if _guard_mode not in ('0', 'off', 'false', 'no'):
         try:
             try:
@@ -141,7 +175,8 @@ def index_paper(md_path, meta_override=None):
         except Exception as _e:
             # A guard that crashes must not block ingestion; log and continue.
             print(f"  ⚠️  content guard unavailable ({type(_e).__name__}: {_e}) — proceeding")
-        if _guard_mode == 'strict' and _verdict.verdict in ('REVIEW', 'UNKNOWN'):
+        if (_guard_mode == 'strict' and _verdict is not None
+                and _verdict.verdict in ('REVIEW', 'UNKNOWN')):
             print(f"  ❌ strict mode: refusing {_verdict.verdict} verdict")
             return False
 
@@ -186,7 +221,8 @@ def index_paper(md_path, meta_override=None):
 
     # Embed
     texts_to_embed = [c['text'] for c in all_children]
-    print(f"  Embedding {len(texts_to_embed)} chunks via llama-server (port 8081)...")
+    print(f"  Embedding {len(texts_to_embed)} chunks via {EMBED_URL} "
+          f"(model {EMBED_MODEL})...")
     embeddings = embed_texts(texts_to_embed)
 
     # Store in ChromaDB

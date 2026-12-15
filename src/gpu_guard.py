@@ -17,8 +17,8 @@ Env switches:
 import os
 import subprocess
 
-LOCAL_URL = "http://localhost:5015/v1"
-LOCAL_MODEL = "qwen38-27b-2x256k"
+LOCAL_URL = "http://localhost:5016/v1"
+LOCAL_MODEL = "qwen4-35b"
 CLOUD_URL = "http://localhost:11434/v1"
 CLOUD_MODEL = "glm-5.3-flash:cloud"
 

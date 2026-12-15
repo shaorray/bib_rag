@@ -246,14 +246,17 @@ def main():
     if args.limit:
         rows = rows[:args.limit]
 
-    # env probe FIRST (clear message, exit 2) — ChatOpenAI defers the
-    # connection, so a dead endpoint would otherwise surface as per-row errors.
-    llm_url = os.environ.get("LLM_URL", "http://localhost:11434/v1")
-    llm_model = os.environ.get("LLM_MODEL", "glm-5.2:cloud")
+    # Resolve the SAME endpoint/model that create_llm() below will pick
+    # (explicit env > library config.json > GPU guard), and export it so the
+    # probe validates the backend the graph actually uses.
+    from src.llm_endpoint import resolve_llm
+    llm_url, llm_model, _route = resolve_llm()
     llm_api_key = os.environ.get("LLM_API_KEY", "not-required")
+    os.environ["LLM_URL"] = llm_url
+    os.environ["LLM_MODEL"] = llm_model
     if not probe_llm(llm_url, llm_model, llm_api_key):
         print(f"LLM endpoint unreachable: {llm_url} (model {llm_model}). "
-              f"Start the gateway (default :11434) or vLLM (:5015) first.",
+              f"Start your model service (see AGENTS.md).",
               file=sys.stderr)
         return 2
 

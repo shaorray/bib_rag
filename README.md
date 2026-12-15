@@ -36,31 +36,46 @@ bib_rag attacks all three at the pipeline level, not the prompt level:
 
 ## Quick start
 
+If you use a coding agent (or want the shortest path), point it at
+**[`AGENTS.md`](AGENTS.md)** — a concise runbook for choosing and configuring
+model services (Ollama, llama.cpp, or any OpenAI-compatible endpoint),
+creating a library, verifying connectivity, and running a demo smoke test.
+
 ```bash
 git clone https://github.com/shaorray/bib_rag.git && cd bib_rag
-python3.10 -m pip install -e . --user        # provides the `bibrag` command
+python3 -m pip install -r requirements.txt
+python3 -m pip install -e . --user            # optional: provides the `bibrag` command
 ```
 
-You need two [llama-server](https://github.com/ggml-org/llama.cpp) style
-services (any OpenAI-compatible endpoint works):
+You need an OpenAI-compatible **embedding** service and optionally a **chat
+LLM** (see [`AGENTS.md`](AGENTS.md) or `GUIDE.md § Prerequisites`):
 
 ```bash
 # embeddings — REQUIRED (bge-m3 recommended; -ub 2048 matters, see docs)
 llama-server -m bge-m3.gguf --port 8081 -c 8192 -ngl 999 --embedding -ub 2048
 # LLM — required only for agentic Q&A / classification / writer-synthesis
-llama-server -m your-model.gguf --port 5015 -c 524288 -ngl 999
+llama-server -m your-model.gguf --port 5016 -c 524288 -ngl 999
+# Or with Ollama: ollama serve & ollama pull bge-m3 && ollama pull qwen2.5:7b
 ```
 
-Create a library and index your papers:
+Create a library (endpoint/model flags are optional; defaults work too) and
+index your papers:
 
 ```bash
-python3.10 -B scripts/setup_library.py --name mybib_rag \
-    --domain "your domain" --wrapper yes --no-interactive
+python3 -B scripts/setup_library.py --name mybib_rag \
+    --domain "your domain" --wrapper yes --no-interactive \
+    --embed-url http://localhost:8081/v1/embeddings --embed-model bge-m3 \
+    --llm-url http://localhost:5016/v1 --llm-model qwen4-35b
 
-python3.10 -B add_papers.py /path/to/pdfs/   # PDF → md → chunked → embedded
+python3 -B src/index_single_paper.py examples/demo_paper.md   # smoke test
+python3 -B add_papers.py /path/to/pdfs/   # PDF → md → chunked → embedded
 
-bibrag config                                # sanity check
+bibrag config                                # sanity check (URLs + models)
+bibrag doctor                                # probes endpoints + index health
 ```
+
+API keys (hosted OpenAI-compatible endpoints) belong in the environment or
+`~/.config/bib_rag/env` (mode 600), never in `config.json`; see `AGENTS.md`.
 
 ## Everyday usage
 

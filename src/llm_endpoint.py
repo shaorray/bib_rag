@@ -21,6 +21,7 @@ ONE contract, used by every LLM-calling helper (subquery, distill):
 from __future__ import annotations
 
 import os
+from typing import Optional
 
 import requests
 
@@ -31,6 +32,13 @@ except ImportError:  # flat (loose-script mode)
         from kb_config import get_config
     except ImportError:  # src/ on sys.path directly
         from src.kb_config import get_config
+try:  # bib_rag-package-try
+    from .service_probe import list_models
+except ImportError:  # flat (loose-script mode)
+    try:
+        from service_probe import list_models
+    except ImportError:
+        from src.service_probe import list_models
 
 
 def env_int(name: str, default: int) -> int:
@@ -38,13 +46,6 @@ def env_int(name: str, default: int) -> int:
     retrieval (matches broaden.py / reranker.py convention)."""
     try:
         return int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        return default
-
-
-def env_float(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
     except (TypeError, ValueError):
         return default
 
@@ -57,29 +58,114 @@ def _discover_model(url: str) -> str:
     failure. Prefers a local model over cloud/alias placeholders."""
     if url in _MODEL_CACHE:
         return _MODEL_CACHE[url]
-    model = ""
-    try:
-        resp = requests.get(f"{url}/models", timeout=10)
-        resp.raise_for_status()
-        ids = [d.get("id") for d in (resp.json().get("data") or [])
-               if isinstance(d, dict) and d.get("id")]
-        ids.sort(key=lambda i: ("cloud" in i.lower(), "abiterated" in i.lower()))
-        if ids:
-            model = ids[0]
-    except Exception:
-        pass
+    ids = list_models(url, timeout=10)
+    ids.sort(key=lambda i: ("cloud" in i.lower(), "abiterated" in i.lower()))
+    model = ids[0] if ids else ""
     _MODEL_CACHE[url] = model
     return model
 
 
-def llm_endpoint() -> tuple[str, str]:
-    """(base_url, model) for the local chat LLM. Never raises."""
-    url = os.environ.get("LLM_URL")
-    if not url:
+def post_chat_completion(url: str, payload: dict, timeout: float = 60,
+                         headers: Optional[dict] = None):
+    """POST a chat-completion payload, retrying once without
+    `chat_template_kwargs` when a server rejects that field.
+
+    The field is understood by vLLM / llama-server (Qwen thinking-off) but
+    strict OpenAI-compatible gateways can reject unknown top-level fields
+    with 400/404/422. Retrying without it keeps those endpoints working;
+    every other response is returned unchanged so callers' error handling
+    (raise_for_status / try-except degradation) behaves as before.
+    """
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    # Hosted OpenAI-compatible APIs need a bearer token; local servers ignore
+    # it. Centralizing here keeps every helper working without threading the
+    # key through each call site.
+    api_key = os.environ.get("LLM_API_KEY", "")
+    if api_key and not any(k.lower() == "authorization" for k in h):
+        h["Authorization"] = f"Bearer {api_key}"
+    resp = requests.post(url, headers=h, json=payload, timeout=timeout)
+    status = getattr(resp, "status_code", 200)
+    if status in (400, 404, 422) and "chat_template_kwargs" in payload:
         try:
-            url = get_config().get("llm_url", "http://localhost:5015/v1")
+            body = (resp.text or "").lower()
         except Exception:
-            url = "http://localhost:5015/v1"
+            body = ""
+        if any(s in body for s in
+               ("chat_template_kwargs", "unexpected", "unknown", "extra")):
+            retry_payload = dict(payload)
+            retry_payload.pop("chat_template_kwargs", None)
+            resp = requests.post(url, headers=h, json=retry_payload,
+                                 timeout=timeout)
+    return resp
+
+
+def llm_endpoint() -> tuple[str, str]:
+    """(base_url, model) for the chat LLM. Never raises.
+
+    Resolution: LLM_URL/LLM_MODEL env > library config.json > toolkit default
+    (model falls back to /models discovery when not configured).
+    """
+    cfg = {}
+    try:
+        cfg = get_config()
+    except Exception:
+        cfg = {}
+    url = (os.environ.get("LLM_URL")
+           or cfg.get("llm_url")
+           or "http://localhost:5016/v1")
     url = url.rstrip("/")
-    model = os.environ.get("LLM_MODEL") or _discover_model(url)
+    model = (os.environ.get("LLM_MODEL")
+             or cfg.get("llm_model")
+             or _discover_model(url))
     return url, model
+
+
+def resolve_llm() -> tuple[str, str, str]:
+    """Return (base_url, model, note) with toolkit-wide precedence:
+
+      1. explicit LLM_URL / LLM_MODEL env vars
+      2. the active library's config.json settings.llm_url / llm_model
+      3. the GPU guard route (local vLLM :5016 vs cloud gateway :11434)
+
+    Used by agentic/eval entry points so a configured library works without
+    exporting anything per session.
+    """
+    env_url = os.environ.get("LLM_URL")
+    env_model = os.environ.get("LLM_MODEL")
+    if env_url or env_model:
+        url = (env_url or "http://localhost:5016/v1").rstrip("/")
+        model = env_model or _discover_model(url) or "qwen4-35b"
+        return url, model, "explicit LLM_URL/LLM_MODEL env"
+
+    cfg = {}
+    try:
+        cfg = get_config()
+    except Exception:
+        cfg = {}
+    settings = {}
+    try:
+        root = cfg.get("data_root")
+        if root:
+            try:  # bib_rag-package-try
+                from .kb_config import read_settings_block
+            except ImportError:
+                from kb_config import read_settings_block
+            settings = read_settings_block(root)
+    except Exception:
+        settings = {}
+    cfg_url = settings.get("llm_url") or ""
+    cfg_model = settings.get("llm_model") or ""
+    if cfg_url or cfg_model:
+        url = (cfg_url or cfg.get("llm_url")
+               or "http://localhost:5016/v1").rstrip("/")
+        model = cfg_model or _discover_model(url) or "qwen4-35b"
+        return url, model, "library config.json"
+
+    try:  # bib_rag-package-try
+        from .gpu_guard import pick_llm
+    except ImportError:
+        from gpu_guard import pick_llm
+    url, model, note = pick_llm()
+    return url.rstrip("/"), model, note

@@ -55,14 +55,17 @@ from typing import Dict, List, Optional, Tuple
 import requests
 
 try:  # bib_rag-package-try
-    from .llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+    from .llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                               post_chat_completion as _post_chat)
 except ImportError:  # flat (loose-script mode)
     try:
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)
     except ImportError:  # src/ on sys.path directly
         import os as _os, sys as _sys
         _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)
 
 
 STATUS_VERIFIED = "verified"
@@ -214,11 +217,11 @@ def _critic(hypothesis: Dict, evidence: List[dict], timeout: int,
         f"How does the evidence bear on the hypothesis?"
     )
     try:
-        resp = requests.post(
+        resp = _post_chat(
             f"{url}/chat/completions",
             headers={"Content-Type": "application/json"},
-            json={
-                "model": model,
+            payload={
+                "model": model, "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content": CRITIC_SYSTEM},
                     {"role": "user", "content": user},

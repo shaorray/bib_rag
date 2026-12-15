@@ -44,6 +44,20 @@ import json
 import os
 from pathlib import Path
 
+# Optional user env file (~/.config/bib_rag/env; chmod 600 — see AGENTS.md).
+# Loaded with setdefault so an explicit shell variable always wins. This is
+# how an API key survives across terminals without putting secrets in
+# config.json.
+try:  # bib_rag-package-try
+    from .service_probe import load_env_file as _load_env_file
+except ImportError:  # flat (loose-script mode)
+    try:
+        from service_probe import load_env_file as _load_env_file
+    except ImportError:
+        def _load_env_file(*_args, **_kwargs):
+            return {}
+_load_env_file()
+
 # ─── Fixed tool-code root ───────────────────────────────────────────────────
 # Default code root = parent of this src/ directory (portable: wherever the
 # repo is cloned, the toolkit follows). Override with BIB_RAG_CODE_ROOT.
@@ -132,9 +146,28 @@ def get_collection_name() -> str:
 
 
 def get_config() -> dict:
-    """All paths/urls for the active library. Embedding/LLM endpoints are shared
-    (bge-m3 and Qwen/Ollama are domain-general services on fixed ports)."""
+    """All paths/urls/models for the active library.
+
+    Embedding/LLM endpoints and model names resolve env > library config.json
+    > toolkit default, so setup can configure them once (see AGENTS.md)
+    instead of exporting shell variables per session.
+    """
     root = get_data_root()
+    settings = read_settings_block(root)
+    embed_url = (os.environ.get("BIB_RAG_EMBED_URL")
+                 or settings.get("embed_url")
+                 or "http://localhost:8081/v1/embeddings")
+    embed_url_raw = (os.environ.get("BIB_RAG_EMBED_URL_RAW")
+                     or embed_url.replace("/v1/embeddings", "/embedding"))
+    embed_model = (os.environ.get("BIB_RAG_EMBED_MODEL")
+                   or settings.get("embed_model")
+                   or "bge-m3")
+    llm_url = (os.environ.get("LLM_URL")
+               or settings.get("llm_url")
+               or "http://localhost:5016/v1")
+    llm_model = (os.environ.get("LLM_MODEL")
+                 or settings.get("llm_model")
+                 or "")
     return {
         "kb_name": get_kb_name(),
         "code_root": get_code_root(),
@@ -151,9 +184,11 @@ def get_config() -> dict:
         "context_md": os.path.join(root, "CONTEXT.md"),   # per-library domain glossary
         "fts_index_path": os.path.join(root, "data", "fts_index.db"),  # BM25 (hybrid_search)
         "reference_graph_path": os.path.join(root, "data", "reference_graph.json"),  # snowballing
-        "embed_url": "http://localhost:8081/v1/embeddings",
-        "embed_url_raw": "http://localhost:8081/embedding",
-        "llm_url": "http://localhost:5015/v1",
+        "embed_url": embed_url,
+        "embed_url_raw": embed_url_raw,
+        "embed_model": embed_model,
+        "llm_url": llm_url,
+        "llm_model": llm_model,
         "collection_name": get_collection_name(),
     }
 
@@ -199,4 +234,7 @@ def print_config():
     print(f"  Parent store:  {cfg['parent_store_dir']}")
     print(f"  Outputs:       {cfg['outputs_dir']}")
     print(f"  Embed URL:     {cfg['embed_url']}")
+    print(f"  Embed model:   {cfg.get('embed_model') or '(unset)'}")
+    print(f"  LLM URL:       {cfg['llm_url']}")
+    print(f"  LLM model:     {cfg.get('llm_model') or '(auto-discover)'}")
     print(f"  Collection:    {cfg['collection_name']}")

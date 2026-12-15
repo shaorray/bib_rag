@@ -52,8 +52,17 @@ try:  # bib_rag-package-try
     from .library_config import get_setting
 except ImportError:  # flat (loose-script mode)
     from library_config import get_setting
+try:  # bib_rag-package-try
+    from .llm_endpoint import post_chat_completion as _post_chat
+except ImportError:  # flat (loose-script mode)
+    from llm_endpoint import post_chat_completion as _post_chat
 
 _CFG = get_config()
+EMBED_MODEL = _CFG.get("embed_model", "bge-m3")
+try:  # bib_rag-package-try
+    from .service_probe import auth_headers as _embed_auth
+except ImportError:  # flat (loose-script mode)
+    from service_probe import auth_headers as _embed_auth
 
 SIM_THRESHOLD = 0.90        # complete-linkage cosine threshold
 EMBED_BATCH = 256
@@ -111,11 +120,13 @@ def embed_keywords(terms, emb_url, use_raw=False):
 
 def _post_embeddings(url, batch, tries=3):
     import requests
-    payload = {"input": batch, "model": "bge-m3"}
+    payload = {"input": batch, "model": EMBED_MODEL}
+    headers = {"Content-Type": "application/json",
+               **_embed_auth("BIB_RAG_EMBED_API_KEY")}
     last = None
     for a in range(tries):
         try:
-            r = requests.post(url, json=payload, timeout=120)
+            r = requests.post(url, headers=headers, json=payload, timeout=120)
             r.raise_for_status()
             data = r.json()
             if isinstance(data, dict) and "data" in data:
@@ -189,15 +200,14 @@ def deterministic_canon(cluster, vocab):
 
 def llm_canonical(leftover_terms, vocab, llm_url, llm_model):
     """For mixed clusters: pick ONE canonical label per multi-member cluster."""
-    import requests
     aliases = {}
 
     def canon(names):
         lines = "\n".join(f"- {t} ({vocab.get(t, 0)} papers)"
                           for t in sorted(names, key=lambda x: -vocab.get(x, 0)))
         try:
-            r = requests.post(llm_url, timeout=120, json={
-                "model": llm_model,
+            r = _post_chat(llm_url, timeout=120, payload={
+                "model": llm_model, "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content":
                         "You merge duplicate scientific topic keywords into ONE "
@@ -299,7 +309,7 @@ def main():
                 llm_inputs.append(
                     [max(g, key=lambda t: vocab.get(t, 0)) for g in groups.values()])
     # stage 4b: LLM canonical for remaining multi-name clusters
-    llm_url = f"{_CFG.get('llm_url', 'http://localhost:5015/v1')}/chat/completions"
+    llm_url = f"{_CFG.get('llm_url', 'http://localhost:5016/v1')}/chat/completions"
     llm_model = get_setting(_CFG["data_root"], "classify_model", "")
     if llm_model:
         llm_aliases = llm_canonical(llm_inputs, vocab, llm_url, llm_model)

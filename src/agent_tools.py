@@ -14,7 +14,6 @@ Usage:
 """
 
 import os, sys
-import requests
 from typing import List, Optional
 
 # ─── Multi-KB config ─────────────────────────────────────────────────────
@@ -29,7 +28,6 @@ except ImportError:  # flat (loose-script mode)
     from parent_store_manager import ParentStoreManager
 _CFG = get_config()
 CHROMA_DB_PATH = _CFG["chroma_path"]
-BIB_RAG_EMBED_URL = _CFG["embed_url"]
 
 # --- Tool output budgets ---------------------------------------------------
 # The agent subgraph re-prefills the WHOLE message history on every iteration.
@@ -119,21 +117,13 @@ class ToolFactory:
         else:
             self.collection = collection
     
-    def embed_query(self, text: str) -> List[float]:
-        """Embed query using llama-server bge-m3."""
+    def embed_query(self, text: str) -> Optional[List[float]]:
+        """Embed query using the shared toolkit embedder."""
         try:
-            resp = requests.post(
-                BIB_RAG_EMBED_URL,
-                headers={"Content-Type": "application/json"},
-                json={"input": text, "model": "bge-m3"},
-                timeout=30
-            )
-            emb = resp.json()["data"][0]["embedding"]
-            norm = sum(x*x for x in emb) ** 0.5
-            return [x/norm for x in emb] if norm > 0 else emb
-        except Exception as e:
-            print(f"❌ Embedding failed: {e}")
-            return None
+            from .embedding import embed_query as _shared
+        except ImportError:  # flat (loose-script mode)
+            from embedding import embed_query as _shared
+        return _shared(text)
     
     def _post_fusion(self, query: str, fused: List[dict],
                      limit: int) -> List[dict]:

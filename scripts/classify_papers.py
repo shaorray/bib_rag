@@ -3,7 +3,7 @@
 classify_papers.py — General-purpose paper classification for any RAG library.
 
 Classifies papers into article_type (review/experimental/methods) + 3 topic
-keywords using an LLM (local Qwen on 5015 by default, or cloud via --backend
+keywords using an LLM (local Qwen on 5016 by default, or cloud via --backend
 cloud). Output is a resumable CSV (source, year, title, article_type, topics)
 consumed by scripts/metadata/apply_tags.py — writing to ChromaDB is decoupled.
 
@@ -342,20 +342,25 @@ def main():
 
     # LLM client
     if args.backend == "local":
-        LOCAL_URL = "http://localhost:5015/v1"
+        # Match the toolkit's active LLM endpoint (kb_config honours the
+        # library/env override; default is local vLLM :5016 qwen4-35b).
+        LOCAL_URL = _CFG.get("llm_url", "http://localhost:5016/v1")
         from library_config import get_setting
-        LOCAL_MODEL = get_setting(_CFG["data_root"], "classify_model", "")
+        LOCAL_MODEL = (get_setting(_CFG["data_root"], "classify_model", "")
+                       or get_setting(_CFG["data_root"], "llm_model", "")
+                       or os.environ.get("LLM_MODEL", ""))
         if not LOCAL_MODEL:
-            sys.exit("ERROR: --backend local needs a local GGUF path. Set it via: "
-                     "(1) <library>/config.json settings.classify_model, or "
-                     "(2) CLASSIFY_MODEL env var. Example: "
-                     "CLASSIFY_MODEL=/path/to/model.gguf")
+            sys.exit("ERROR: --backend local needs a model id/path. Set it via: "
+                     "(1) <library>/config.json settings.llm_model (or "
+                     "classify_model), or (2) LLM_MODEL / CLASSIFY_MODEL env var. "
+                     "Example: LLM_MODEL=qwen4-35b  — see AGENTS.md for model setup")
         llm_url, llm_model = LOCAL_URL, LOCAL_MODEL
     else:
         llm_url, llm_model = "http://localhost:11434/v1", "glm-5.2:cloud"
 
     from openai import OpenAI
-    client = OpenAI(base_url=llm_url, api_key="ollama")
+    client = OpenAI(base_url=llm_url,
+                    api_key=os.environ.get("LLM_API_KEY") or "ollama")
 
     # collect papers
     if args.titles_csv:

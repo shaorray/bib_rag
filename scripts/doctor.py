@@ -35,7 +35,8 @@ Checks (all zero-LLM, mostly offline):
     C7  Zotero local API   — probe with Allowed-Request header; item count
                              vs parent_store drift (research-hub zotero_drift)
   P2 config:
-    C8  endpoints          — embed/LLM URL configured (existence, not probed)
+    C8  endpoints          — embed/LLM URLs configured and probed (unless
+                             --skip-network; unreachable = WARN with remedy)
     C9  built indexes      — FTS + reference graph built at all (INFO if not)
 
 Usage:
@@ -64,6 +65,10 @@ sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
 from kb_config import parse_kb_arg, get_config  # noqa: E402
+try:
+    from service_probe import probe_embedding, probe_llm  # noqa: E402
+except Exception:  # pragma: no cover - keep doctor usable without requests
+    probe_embedding = probe_llm = None
 
 # ---------------------------------------------------------------------------
 # CheckResult (research-hub mechanism)
@@ -107,19 +112,6 @@ def _open_ro(path: str) -> Optional[sqlite3.Connection]:
 def _sanitize(source: str) -> str:
     """EXACTLY the kb_config/hybrid_search source→filename mapping."""
     return re.sub(r"[^\w\-]", "_", source)[:100]
-
-
-def _meta_of(parent_store_dir: str, source: str) -> tuple:
-    """(title, year) from a parent_store file's first parent."""
-    safe = re.sub(r"[^\w\-]", "_", source)[:100]
-    path = os.path.join(parent_store_dir, f"{safe}.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            parents = json.load(f)
-        m = parents[0].get("meta", {}) or {}
-        return (m.get("title", "") or "", str(m.get("year", "") or ""))
-    except Exception:
-        return "", ""
 
 
 # ---------------------------------------------------------------------------
@@ -1432,18 +1424,57 @@ def check_zotero(cfg: dict, cache_path: Optional[str] = None) -> List[CheckResul
 # C8/C9 — config & built indexes
 # ---------------------------------------------------------------------------
 
-def check_endpoints(cfg: dict) -> List[CheckResult]:
+def check_endpoints(cfg: dict, probe: bool = True,
+                    timeout: float = 2.0) -> List[CheckResult]:
+    """Check configured embedding/LLM endpoints.
+
+    With probe=True (default, skipped under --skip-network) the endpoints are
+    actually contacted: an embedding POST must return a vector, the LLM's
+    /models must answer. Unreachable services are WARN (not FAIL — doctor is
+    about the library, and search still works offline for other checks).
+    """
     out = []
-    for label, url in (("embed", cfg.get("embed_url")),
-                       ("llm", os.environ.get("LLM_URL"))):
-        if url:
-            out.append(CheckResult(f"endpoint_{label}", OK,
-                                   f"configured: {url} (not probed)"))
-        else:
+    targets = (
+        ("embed", cfg.get("embed_url"),
+         cfg.get("embed_model") or "bge-m3"),
+        ("llm", cfg.get("llm_url"),
+         cfg.get("llm_model") or ""),
+    )
+    for label, url, model in targets:
+        if not url:
             out.append(CheckResult(
                 f"endpoint_{label}", INFO,
-                "not configured in env" + (" (expected — optional)" if label == "llm" else ""),
-                remedy="export LLM_URL=... for writer/evaluate" if label == "llm" else ""))
+                "not configured" + (" (optional for plain search)" if label == "llm" else ""),
+                remedy="see AGENTS.md (model setup)"))
+            continue
+        if not probe or probe_embedding is None:
+            out.append(CheckResult(f"endpoint_{label}", OK,
+                                   f"configured: {url} (not probed)"))
+            continue
+        if label == "embed":
+            r = probe_embedding(url, model, timeout=timeout)
+            if r.get("ok"):
+                out.append(CheckResult(
+                    "endpoint_embed", OK,
+                    f"reachable: {url} (model={model}, dim={r.get('dim')})"))
+            else:
+                out.append(CheckResult(
+                    "endpoint_embed", WARN,
+                    f"unreachable at {url}: {r.get('error')}",
+                    remedy="start the embedding service (see AGENTS.md)"))
+        else:
+            r = probe_llm(url, model, timeout=timeout)
+            if r.get("ok"):
+                msg = (f"reachable: {url} "
+                       f"(model={r.get('model') or model or 'auto'})")
+                if r.get("warning"):
+                    msg += f" — {r['warning']}"
+                out.append(CheckResult("endpoint_llm", OK, msg))
+            else:
+                out.append(CheckResult(
+                    "endpoint_llm", WARN,
+                    f"unreachable at {url}: {r.get('error')}",
+                    remedy="optional for plain search; start LLM (see AGENTS.md)"))
     return out
 
 
@@ -1476,7 +1507,7 @@ def run_doctor(skip_network: bool = False, strict: bool = False,
     cfg = get_config()
     checks: List[Callable] = [
         lambda: check_built_indexes(cfg),
-        lambda: check_endpoints(cfg),
+        lambda: check_endpoints(cfg, probe=not skip_network),
         lambda: check_parent_store(cfg),
         lambda: check_index_drift(cfg, strict),
         lambda: check_reference_graph(cfg),

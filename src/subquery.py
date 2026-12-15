@@ -49,14 +49,17 @@ from typing import List, Optional
 import requests
 
 try:  # bib_rag-package-try
-    from .llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int  # noqa: F401
+    from .llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                               post_chat_completion as _post_chat)  # noqa: F401
 except ImportError:  # flat (loose-script mode)
     try:
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int  # noqa: F401
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)  # noqa: F401
     except ImportError:  # src/ on sys.path directly (no package context)
         import os as _os, sys as _sys
         _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-        from llm_endpoint import llm_endpoint as _llm_endpoint, env_int as _env_int  # noqa: F401
+        from llm_endpoint import (llm_endpoint as _llm_endpoint, env_int as _env_int,
+                                  post_chat_completion as _post_chat)  # noqa: F401
 
 
 # ─── prompt ────────────────────────────────────────────────────────────────
@@ -185,11 +188,11 @@ def expand_query(query: str, n: Optional[int] = None,
         except Exception:
             pass
     try:
-        resp = requests.post(
+        resp = _post_chat(
             f"{url}/chat/completions",
             headers={"Content-Type": "application/json"},
-            json={
-                "model": model,
+            payload={
+                "model": model, "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": _build_user_message(query)},

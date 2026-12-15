@@ -34,6 +34,10 @@ try:  # bib_rag-package-try
     from .kb_config import get_config, parse_kb_arg
 except ImportError:  # flat (loose-script mode)
     from kb_config import get_config, parse_kb_arg
+try:  # bib_rag-package-try
+    from .llm_endpoint import post_chat_completion as _post_chat
+except ImportError:  # flat (loose-script mode)
+    from llm_endpoint import post_chat_completion as _post_chat
 
 _argv = parse_kb_arg()
 if _argv:
@@ -50,8 +54,6 @@ except ImportError:
 
 # ─── LLM call (OpenAI-compatible, same endpoint as the rest of bib_rag) ─────
 def _llm_json(system: str, user: str, max_tokens: int = 2000) -> dict:
-    import requests
-
     cfg = llm_settings()
     url = cfg["url"].rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -59,6 +61,7 @@ def _llm_json(system: str, user: str, max_tokens: int = 2000) -> dict:
         headers["Authorization"] = f"Bearer {cfg['key']}"
     body = {
         "model": cfg["model"],
+        "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -69,7 +72,7 @@ def _llm_json(system: str, user: str, max_tokens: int = 2000) -> dict:
     # local reasoning models: keep content non-empty
     if os.environ.get("TREE_NO_REASONING", "1") == "1":
         body["reasoning_effort"] = "none"
-    r = requests.post(url, headers=headers, json=body, timeout=300)
+    r = _post_chat(url, payload=body, headers=headers, timeout=300)
     r.raise_for_status()
     data = r.json()
     text = data["choices"][0]["message"]["content"] or ""

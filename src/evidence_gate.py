@@ -159,12 +159,3 @@ def gap_instruction(coverage: Dict) -> str:
             "supporting evidence in the knowledge base."
         )
     return ""
-
-
-def search_child_chunks_tool_note() -> str:
-    """One-line note for the orchestrator prompt about hybrid channels."""
-    return (
-        "search_child_chunks fuses dense + BM25 channels (RRF); results "
-        "carry a `channels:` tag — results found by BOTH channels are "
-        "typically the strongest matches."
-    )

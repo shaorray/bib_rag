@@ -28,9 +28,11 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/Disk_bot/RAG/bib_rag")
-sys.path.insert(1, "/Disk_bot/RAG/bib_rag/src")
-os.environ.setdefault("BIB_RAG_HOME", "/Disk_bot/RAG")
+from pathlib import Path as _Path
+_REPO = _Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO))
+sys.path.insert(1, str(_REPO / "src"))
+os.environ.setdefault("BIB_RAG_HOME", str(_REPO.parent))
 os.environ.setdefault("BIB_RAG_KB_NAME", "eph_rag")
 
 

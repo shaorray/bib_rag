@@ -23,9 +23,9 @@ def main():
     from langgraph.errors import GraphInterrupt
     from agentic_query import invoke_with_interrupt_handling
 
-    # --- LLM setup: Qwen3.6-35B via llama-server on port 5015 ---
-    llm_url = os.environ.get("LLM_URL", "http://localhost:5015/v1")
-    model_name = os.environ.get("LLM_MODEL", "qwen3.6-35b")
+    # --- LLM setup: local Qwen4-35B via vLLM on port 5016 ---
+    llm_url = os.environ.get("LLM_URL", "http://localhost:5016/v1")
+    model_name = os.environ.get("LLM_MODEL", "qwen4-35b")
     print(f"🔗 LLM URL: {llm_url}")
     print(f"🤖 Model: {model_name}")
 
@@ -36,6 +36,7 @@ def main():
             api_key="not-needed",  # llama-server doesn't require auth
             temperature=0.1,
             max_tokens=8192,
+            model_kwargs={"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
         )
         # Quick health check
         print("⏳ Testing LLM connection...")
@@ -43,7 +44,7 @@ def main():
         print(f"✅ LLM OK: {health.content}")
     except Exception as e:
         print(f"❌ LLM connection failed: {e}")
-        print("   Make sure llama-server is running on port 5015 with Qwen3.6-35B loaded.")
+        print("   Make sure vLLM is running on port 5016 with Qwen4-35B loaded.")
         print("   Exiting.")
         return 1
 

@@ -51,7 +51,7 @@ Why the grill pre-step exists (lessons from the original bib_rag_writer.py):
 Borrowed from: https://github.com/mattpocock/skills (skills/productivity/grill-me/SKILL.md)
 """
 
-import sys, os, re, json, argparse, requests, tempfile
+import sys, os, re, json, argparse, tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -61,6 +61,14 @@ try:  # bib_rag-package-try
     from .kb_config import get_config
 except ImportError:  # flat (loose-script mode)
     from kb_config import get_config
+try:  # bib_rag-package-try
+    from .llm_endpoint import post_chat_completion as _post_chat
+except ImportError:  # flat (loose-script mode)
+    from llm_endpoint import post_chat_completion as _post_chat
+try:  # bib_rag-package-try
+    from .embedding import embed_query
+except ImportError:  # flat (loose-script mode)
+    from embedding import embed_query
 
 # === Paths ===
 _CFG = get_config()
@@ -75,11 +83,23 @@ ZOTERO_BASE = "http://localhost:23119/api/users/0"  # informational only — not
 CHROMA_PATH = _CFG["chroma_path"]
 
 # === LLM endpoints ===
-# Default: llama-server (Qwen3.6-35B-A3B on port 5015) — your primary inference.
-# We do NOT use vLLM. vLLM is removed from the chain entirely.
-LLM_ENDPOINTS = [
-    ("http://127.0.0.1:5015/v1", "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"),
-]
+# Resolved from LLM_URL/LLM_MODEL env > library config.json > local default.
+# Keeping LLM_ENDPOINTS as a list preserves the fallback-chain shape.
+def _resolve_llm_endpoints():
+    try:
+        try:
+            from .llm_endpoint import llm_endpoint as _llm_endpoint
+        except ImportError:
+            from llm_endpoint import llm_endpoint as _llm_endpoint
+        url, model = _llm_endpoint()
+        if not model:
+            model = _CFG.get("llm_model") or "qwen4-35b"
+        return [(url, model)]
+    except Exception:
+        return [("http://127.0.0.1:5016/v1", "qwen4-35b")]
+
+
+LLM_ENDPOINTS = _resolve_llm_endpoints()
 
 
 def call_llm(messages, max_tokens=600, temperature=0.3, timeout=120) -> str:
@@ -87,11 +107,11 @@ def call_llm(messages, max_tokens=600, temperature=0.3, timeout=120) -> str:
     last_err = None
     for url, model in LLM_ENDPOINTS:
         try:
-            resp = requests.post(
+            resp = _post_chat(
                 f"{url}/chat/completions",
                 headers={"Content-Type": "application/json"},
-                json={
-                    "model": model,
+                payload={
+                    "model": model, "chat_template_kwargs": {"enable_thinking": False},
                     "messages": messages,
                     "max_tokens": max_tokens,
                     "temperature": temperature,
@@ -282,14 +302,6 @@ def interactive_grill(topic: str, spec_fields) -> Dict:
     return spec
 
 
-def _spec_choices(spec_fields, name):
-    """Choices list for a field from the active spec_fields ([] = freeform)."""
-    for fname, _, choices in spec_fields:
-        if fname == name:
-            return choices if isinstance(choices, list) else []
-    return []
-
-
 def auto_grill(topic: str, glossary: Dict, spec_fields) -> Dict:
     """Auto-fill the spec using an LLM that has read CONTEXT.md.
 
@@ -370,15 +382,6 @@ def build_scoped_query(topic: str, spec: Dict) -> str:
                 parts.append(hint)
                 seen.update(hint_words)
     return " ".join(parts)
-
-
-def embed_query(text: str) -> List[float]:
-    """Embed query text via the shared toolkit embedder (src/embedding.py)."""
-    try:
-        from .embedding import embed_query as _shared
-    except ImportError:  # flat (loose-script mode)
-        from embedding import embed_query as _shared
-    return _shared(text)
 
 
 def read_long_document(query: str, source: str, top: int = 3) -> List[Dict]:

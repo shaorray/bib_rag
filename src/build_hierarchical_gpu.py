@@ -47,6 +47,12 @@ PARENT_STORE_DIR = _CFG["parent_store_dir"]
 METADATA_LOG = _CFG["metadata_log"]
 CHECKPOINT_FILE = _CFG["checkpoint_file"]
 BIB_RAG_EMBED_URL = _CFG["embed_url"]
+BIB_RAG_EMBED_MODEL = _CFG.get("embed_model", "bge-m3")
+
+try:  # bib_rag-package-try
+    from .service_probe import auth_headers as _embed_auth
+except ImportError:  # flat (loose-script mode)
+    from service_probe import auth_headers as _embed_auth
 
 # ============== Text Processing ==============
 # Chunking/cleaning logic lives in chunking.py (shared with build_hierarchical
@@ -79,8 +85,9 @@ def embed_batch(texts: list) -> list:
         try:
             resp = requests.post(
                 BIB_RAG_EMBED_URL,
-                headers={"Content-Type": "application/json"},
-                json={"input": texts, "model": "bge-m3"},
+                headers={"Content-Type": "application/json",
+                         **_embed_auth("BIB_RAG_EMBED_API_KEY")},
+                json={"input": texts, "model": BIB_RAG_EMBED_MODEL},
                 timeout=60 if attempt == 0 else 180
             )
             resp.raise_for_status()
@@ -182,6 +189,9 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
         batch_metas = {}
         children_so_far = 0   # Per-paper metadata for incremental_metadata.json
         child_metas = []   # Per-child metadata for ChromaDB batch insert
+        batch_papers_with_chunks = []  # papers newly marked processed in this batch
+        batch_failed_sources = set()   # papers with at least one failed embed batch
+        batch_store_ok = True
         
         for i, fp in enumerate(files, batch_start + 1):
             if fp.name in checkpoint['processed'] and not rebuild:
@@ -261,6 +271,7 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
                 children_so_far = len(all_children)
                 
                 checkpoint['processed'].add(fp.name)
+                batch_papers_with_chunks.append(fp.name)
                 stats['success'] += 1
                 
             except Exception as e:
@@ -271,30 +282,40 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
         # Embed and store children in ChromaDB
         if all_children:
             print(f"\n[{bn}/{tbn}] Embedding {len(all_children)} child chunks via GPU...")
+            _used_ids = set()
             
             # Batch embed — pair each batch with its children so a failed batch
             # drops ITS OWN children (not the tail); storing a child under another
             # chunk's embedding permanently corrupts retrieval for both.
             texts_to_embed = [c['text'] for c in all_children]
             aligned = []  # (child, embedding) pairs that embedded successfully
+            aligned_metas = []
             
             for i in range(0, len(texts_to_embed), BATCH_EMBED_SIZE):
                 batch_slice = slice(i, i + BATCH_EMBED_SIZE)
                 batch_texts = texts_to_embed[i:i+BATCH_EMBED_SIZE]
+                batch_children = all_children[i:i+BATCH_EMBED_SIZE]
                 batch_embs = embed_batch(batch_texts)
                 
                 if not batch_embs or len(batch_embs) != len(batch_texts):
                     print(f"   ⚠️  Failed to embed batch {i//BATCH_EMBED_SIZE + 1} "
                           f"({len(batch_texts)} children) — skipped")
                     stats['failed'] += len(batch_texts)
+                    batch_failed_sources.update(
+                        c.get('source') or '' for c in batch_children)
                     continue
-                aligned.extend(zip(all_children[i:i+BATCH_EMBED_SIZE], batch_embs))
+                aligned.extend(zip(batch_children, batch_embs))
+                aligned_metas.extend(child_metas[i:i+BATCH_EMBED_SIZE])
             
             if len(aligned) != len(all_children):
                 print(f"   ❌ Embedding mismatch: {len(aligned)}/{len(all_children)} stored")
             
             all_children = [c for c, _ in aligned]
             embeddings = [e for _, e in aligned]
+            # Keep metadata aligned with the filtered children: a failed batch
+            # used to leave child_metas unshifted, giving every later chunk
+            # the metadata of an unrelated earlier child.
+            child_metas = aligned_metas
             
             # Store in ChromaDB — batch insert to reduce RAM (ChromaDB's internal buffering)
             try:
@@ -305,7 +326,16 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
                 batch_embs = []
                 for j, (child, emb) in enumerate(zip(all_children, embeddings)):
                     child_meta = child_metas[j] if j < len(child_metas) else {}
-                    batch_ids.append(f"{child['source']}:{child['section']}:idx{child['idx']}:child:{int(time.time()*1000)}")
+                    # Deterministic per-chunk id. The old ms-timestamp suffix collided inside a
+                    # batch (same millisecond) and ChromaDB aborted the whole insert.
+                    _sig = hashlib.md5(
+                        f"{child['source']}|{child['section']}|{child['idx']}|{child['text'][:160]}".encode()
+                    ).hexdigest()[:16]
+                    _cid = f"{child['source']}:{child['section']}:idx{child['idx']}:child:{_sig}"
+                    while _cid in _used_ids:
+                        _cid += "x"
+                    _used_ids.add(_cid)
+                    batch_ids.append(_cid)
                     batch_docs.append(child['text'])
                     batch_meta_dicts.append({
                         'source': child['source'],
@@ -324,12 +354,20 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
                     })
                     batch_embs.append(emb)
                 
-                db._collection.add(
-                    ids=batch_ids,
-                    embeddings=batch_embs,
-                    documents=batch_docs,
-                    metadatas=batch_meta_dicts
-                )
+                # ChromaDB caps a single add() at ~5461 vectors — split larger batches,
+                # otherwise the whole paper batch is rejected and silently lost.
+                # Use upsert so retries / resumed runs overwrite the same
+                # deterministic ids instead of failing with DuplicateIDError.
+                _CHROMA_MAX_ADD = 2000
+                _write = getattr(db._collection, "upsert", None) or db._collection.add
+                for _off in range(0, len(batch_ids), _CHROMA_MAX_ADD):
+                    _sl = slice(_off, _off + _CHROMA_MAX_ADD)
+                    _write(
+                        ids=batch_ids[_sl],
+                        embeddings=batch_embs[_sl],
+                        documents=batch_docs[_sl],
+                        metadatas=batch_meta_dicts[_sl]
+                    )
                 
                 stats['children'] += len(all_children)
                 print(f"   ✅ Stored {len(all_children)} children in ChromaDB (batch)")
@@ -337,12 +375,23 @@ def build_hierarchical_gpu(papers_dir, batch_size=50, rebuild=False):
             except Exception as e:
                 print(f"   ❌ ChromaDB store failed: {str(e)[:80]}")
                 stats['failed'] += len(all_children)
+                batch_store_ok = False
         
         # Save checkpoint (atomic — truncated checkpoint bricks resume)
         try:  # bib_rag-package-try
             from .chunking import atomic_json_dump
         except ImportError:  # flat (loose-script mode)
             from chunking import atomic_json_dump
+        # Never checkpoint/metadata-mark papers whose chunks were not stored
+        # (store failure or a failed embedding slice): on resume they must be
+        # retried, not skipped as processed. Upsert makes that retry safe.
+        if not batch_store_ok:
+            rollback = set(batch_papers_with_chunks)
+        else:
+            rollback = set(batch_failed_sources)
+        for _name in rollback:
+            checkpoint['processed'].discard(_name)
+            batch_metas.pop(_name, None)
         atomic_json_dump({'processed': list(checkpoint['processed']), 'last_batch': bn},
                          CHECKPOINT_FILE)
         

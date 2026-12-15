@@ -74,17 +74,6 @@ def _warn_unavailable(detail: str) -> None:
           f"(warning once per process)", file=sys.stderr)
 
 
-def rerank_available() -> bool:
-    """Probe the rerank service (cheap; cached by the caller if needed)."""
-    try:
-        req = urllib.request.Request(RERANK_URL.rsplit('/v1/rerank', 1)[0]
-                                      + '/health')
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
 def _is_too_large(err: urllib.error.HTTPError) -> bool:
     """The server's own verdict for a pair that exceeds its micro-batch:
     'input (2116 tokens) is too large to process. increase the physical
@@ -184,7 +173,10 @@ def rerank_results(query: str, results: List[dict],
             return results[:top_k] if top_k else results
         scores.extend(part)
 
-    order = sorted(range(len(results)), key=lambda i: -(scores[i] or -1e9))
+    # `0.0` is a valid cross-encoder logit: test for None explicitly, not
+    # truthiness, or a legitimate zero sorts below every negative score.
+    order = sorted(range(len(results)),
+                   key=lambda i: -(scores[i] if scores[i] is not None else -1e9))
     reordered = []
     for i in order:
         e = dict(results[i])

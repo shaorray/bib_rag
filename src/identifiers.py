@@ -115,15 +115,6 @@ def normalize_doi(raw: str) -> Optional[str]:
     return doi or None
 
 
-def doi_equal(a: str, b: str) -> bool:
-    """True when both raw strings normalize to the same DOI.
-    False when either side has no DOI (caller decides what that means)."""
-    na, nb = normalize_doi(a), normalize_doi(b)
-    if not na or not nb:
-        return False
-    return na == nb
-
-
 # --- arXiv -------------------------------------------------------------------
 
 _ARXIV_RE = re.compile(

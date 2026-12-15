@@ -41,9 +41,9 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 try:  # bib_rag-package-try
-    from .kb_config import get_config, parse_kb_arg
+    from .kb_config import get_config, parse_kb_arg, read_settings_block
 except ImportError:  # flat (loose-script mode)
-    from kb_config import get_config, parse_kb_arg
+    from kb_config import get_config, parse_kb_arg, read_settings_block
 
 _argv = parse_kb_arg()
 if _argv:
@@ -62,13 +62,22 @@ def _llm_settings() -> dict:
 
     Returns a dict with 'model' (litellm-style) and optional 'api_base'/'key'.
     """
-    url = os.environ.get("LLM_URL", "http://localhost:11434/v1")
-    model = os.environ.get("LLM_MODEL", "glm-5.2:cloud")
+    settings = {}
+    try:
+        settings = read_settings_block(_CFG["data_root"])
+    except Exception:
+        settings = {}
+    url = (os.environ.get("LLM_URL")
+           or settings.get("llm_url")
+           or "http://localhost:5016/v1")
+    model = (os.environ.get("LLM_MODEL")
+             or settings.get("llm_model")
+             or "qwen4-35b")
     key = os.environ.get("LLM_API_KEY", "not-required")
     # PageIndex uses litellm: an OpenAI-compatible base_url maps to
     # "openai/<model>" with api_base/api_key passed per-call. We expose the
     # raw values and let the adapter translate when it invokes the model.
-    return {"url": url, "model": model, "key": key}
+    return {"url": url, "model": model, "chat_template_kwargs": {"enable_thinking": False}, "key": key}
 
 
 def llm_settings() -> dict:
@@ -128,6 +137,16 @@ def _install_model_router() -> None:
     os.environ.setdefault("OPENAI_API_BASE", cfg["url"])
     os.environ.setdefault("OPENAI_BASE_URL", cfg["url"])
     os.environ.setdefault("OPENAI_API_KEY", cfg["key"])
+    # Forward the thinking-off hint through the vendored chokepoint's own
+    # backend contextvar (it is merged into litellm.completion(...)). Local
+    # Qwen reasoning models leak chain-of-thought into `content` without it;
+    # cloud gateway models don't need the vLLM/llama-server-specific kwarg.
+    if cfg.get("chat_template_kwargs") and "cloud" not in litellm_model.lower():
+        import contextvars
+        _vu._llm_backend = contextvars.ContextVar(
+            "pageindex_llm_backend",
+            default={"extra_body": {"chat_template_kwargs": dict(cfg["chat_template_kwargs"])}},
+        )
     _vu.llm_completion = _patched
     _vu._bib_rag_router_installed = True
 

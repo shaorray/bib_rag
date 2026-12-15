@@ -25,11 +25,41 @@ pip install -r requirements.txt
 #    'google.protobuf.internal'", export PYTHONPATH to your user site-packages
 #    (see Troubleshooting) — the generated wrappers do this automatically.
 
-# 3. One-time services (see "Prerequisites" below): embedding server on 8081,
-#    optional LLM on 11434/5015.
+# 3. Model setup + library
+#    Agent-friendly runbook: see AGENTS.md (choose Ollama / llama.cpp /
+#    OpenAI-compatible endpoint, write config.json, verify, demo smoke test).
+#    Or do it manually: start an embedding service on 8081 and optionally an
+#    LLM on 5016 (see Prerequisites), then create your first library:
+/usr/bin/python3.10 -B scripts/setup_library.py \
+    --name mybib_rag --domain "your domain" --wrapper yes --no-interactive \
+    --embed-url http://localhost:8081/v1/embeddings --embed-model bge-m3
+```
 
-# 4. Create your first library:
-/usr/bin/python3.10 -B scripts/setup_library.py
+### Model endpoint config
+
+The library's `config.json` holds four non-secret keys (env vars still win
+over the file):
+
+```json
+"settings": {
+  "embed_url":   "http://localhost:11434/v1/embeddings",
+  "embed_model": "bge-m3",
+  "llm_url":     "http://localhost:11434/v1",
+  "llm_model":   "qwen2.5:7b"
+}
+```
+
+API keys (for hosted OpenAI-compatible APIs) belong in the environment or in
+`~/.config/bib_rag/env` (KEY=VALUE lines, mode 600), which is loaded
+automatically. Never put secrets in `config.json`. Per-session overrides:
+`BIB_RAG_EMBED_URL`, `BIB_RAG_EMBED_MODEL`, `LLM_URL`, `LLM_MODEL`,
+`LLM_API_KEY`, `BIB_RAG_EMBED_API_KEY`.
+
+Check setup any time (agent can parse the JSON output):
+
+```bash
+python3 -B scripts/doctor.py             # probes endpoints + index health
+python3 -B scripts/doctor.py --json
 ```
 
 Where libraries live: by default, **next to the repo clone** (`<clone>/../<name>_rag/`).
@@ -79,30 +109,55 @@ LIBRARY.md. Re-running a failed scaffold resumes cleanly.
 
 ## Prerequisites (shared services, one-time)
 
+**First-time setup:** follow [`AGENTS.md`](AGENTS.md) — a concise runbook for
+agents/humans to pick a backend (Ollama, llama.cpp, or any OpenAI-compatible
+endpoint), write config, and verify it. The commands below are the underlying
+recipe.
+
 | Service | Port | Purpose | Notes |
 |---|---|---|---|
-| bge-m3 embeddings | 8081 | indexing + semantic query | see start command below |
-| Qwen classifier | 5015 | batch article_type/topic tagging (optional) | only for classify step |
-| Ollama | 11434 | agentic Q&A, cloud classify (optional) | `ollama serve` |
+| embeddings | 8081 (default) | indexing + semantic query | REQUIRED; any OpenAI-compatible `/v1/embeddings` endpoint (bge-m3 recommended) |
+| chat LLM | 5016 (default) | agentic Q&A, writer, classification (optional for plain search) | any OpenAI-compatible `/v1` server |
+| cloud gateway | 11434 | optional fallback / Ollama (`ollama serve`) | used by the GPU guard when local GPU is busy |
+
+Quick Ollama recipe (no GGUF management; set `embed_url`/`llm_url` to
+`http://localhost:11434/v1` and `embed_model` to `bge-m3`):
+
+```bash
+ollama serve &
+ollama pull bge-m3
+ollama pull qwen2.5:7b
+```
+
+llama.cpp recipe:
 
 ```bash
 # start the embedding server (the -ub 2048 flag is REQUIRED — see Troubleshooting)
 llama-server -m /path/to/bge-m3.gguf \
   --port 8081 -c 8192 -ngl 999 --embedding -ub 2048 &
 curl http://localhost:8081/health   # → {"status":"ok"}
+# optional chat model (any instruct GGUF)
+llama-server -m /path/to/chat-model.gguf --port 5016 -c 8192 -ngl 999 &
 ```
 
-**Python**: always `/usr/bin/python3.10 -B`. Bare `python3` is a pyenv shim
-without deps. The wrappers also set PYTHONPATH to dodge a system-protobuf
-shadowing issue that breaks chromadb imports.
+**Python**: use an interpreter that has `requirements.txt` installed. On the
+original development machine that is `/usr/bin/python3.10 -B` (bare `python3`
+there is a pyenv shim); the generated wrappers default to the interpreter
+that ran `setup_library.py` and honor `BIB_RAG_PYTHON`. The wrappers also set
+PYTHONPATH to dodge a system-protobuf shadowing issue that breaks chromadb
+imports.
 
 ## First paper in, first answer out
 
 ```bash
+# 0. no paper handy? use the bundled synthetic demo note
+neuro-rag src/index_single_paper.py examples/demo_paper.md
+neuro-rag src/query_bib_rag.py "Why is the demo spectrometer calibrated at 532 nm?" --top 3
+
 # 1. markdown paper somewhere durable (convert PDFs with pymupdf4llm; never /tmp)
 # 2. index:
 neuro-rag src/index_single_paper.py /path/to/paper.md
-#    → chunks, embeds via 8081, stores into <name>_rag/chroma_db_new
+#    → chunks, embeds via your configured endpoint, stores into <name>_rag/chroma_db_new
 
 # 3. query it back:
 neuro-rag src/query_bib_rag.py "distinctive phrase from that paper" --top 3

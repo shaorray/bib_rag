@@ -32,14 +32,15 @@ def create_llm():
     # without them the limiter assumed a cloud model, enabled mid-loop
     # compression, and the compress prompt blew the 4096-token local slot
     # (server-side 400 'exceed_context_size_error').
-    os.environ.setdefault("LLM_URL", "http://localhost:5015/v1")
-    os.environ.setdefault("LLM_MODEL", "qwen3.6-35b")
+    os.environ.setdefault("LLM_URL", "http://localhost:5016/v1")
+    os.environ.setdefault("LLM_MODEL", "qwen4-35b")
     return ChatOpenAI(
         base_url=os.environ["LLM_URL"],
         model=os.environ["LLM_MODEL"],
         api_key="not-needed",
         temperature=0.1,
         max_tokens=8192,
+        model_kwargs={"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
     )
 
 

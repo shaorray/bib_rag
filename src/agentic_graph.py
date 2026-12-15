@@ -13,7 +13,7 @@ Usage:
     from src.agentic_graph import create_agent_graph
     from src.agent_tools import ToolFactory
 
-    llm = ChatOpenAI(base_url="http://localhost:5015/v1", model="qwen38-27b-2x256k")
+    llm = ChatOpenAI(base_url="http://localhost:5016/v1", model="qwen4-35b", extra_body={"chat_template_kwargs": {"enable_thinking": False}})
     factory = ToolFactory()
     tools = factory.create_tools()  # list of LangChain tools
     graph = create_agent_graph(llm, tools)

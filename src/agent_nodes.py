@@ -56,9 +56,10 @@ def _resolve_limits():
     # cloud tier. VLLM_SERVE=0 (llama-server back on :5015) restores the
     # conservative slot path; VLLM_SERVE=1 forces the vLLM path.
     serve = os.environ.get("VLLM_SERVE", "")
-    is_vllm_serve = serve == "1" or (serve != "0" and ":5015" in llm_url
+    local_port = ":5015" in llm_url or ":5016" in llm_url
+    is_vllm_serve = serve == "1" or (serve != "0" and local_port
                                      and not model.endswith(".gguf"))
-    is_local = model.endswith(".gguf") or ":5015" in llm_url
+    is_local = model.endswith(".gguf") or local_port
     if is_local and is_vllm_serve:
         return iters or 12, tools or 10   # vLLM continuous batching: fast
     if is_local:
@@ -91,7 +92,7 @@ def is_vllm() -> bool:
         return False
     model = os.environ.get("LLM_MODEL", "")
     llm_url = os.environ.get("LLM_URL", "")
-    return ":5015" in llm_url and not model.endswith(".gguf")
+    return (":5015" in llm_url or ":5016" in llm_url) and not model.endswith(".gguf")
 
 
 def is_local_llm() -> bool:
@@ -105,7 +106,7 @@ def is_local_llm() -> bool:
         return False
     model = os.environ.get("LLM_MODEL", "")
     llm_url = os.environ.get("LLM_URL", "")
-    return model.endswith(".gguf") or ":5015" in llm_url
+    return model.endswith(".gguf") or ":5015" in llm_url or ":5016" in llm_url
 
 
 # Context-compression trigger. A local 4096-token slot needs aggressive

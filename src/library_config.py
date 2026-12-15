@@ -18,9 +18,11 @@ config.json shape (all keys optional):
 {
   "library": "eph_rag",            // informational
   "settings": {
-    "classify_model":  "/path/to/model.gguf",
-    "llm_url":         "http://localhost:11434/v1",
-    "llm_model":       "glm-5.2:cloud",
+    "classify_model":  "qwen4-35b",
+    "embed_url":       "http://localhost:8081/v1/embeddings",
+    "embed_model":     "bge-m3",
+    "llm_url":         "http://localhost:5016/v1",
+    "llm_model":       "qwen4-35b",
     "bib_path":        "/path/to/My Library.bib",
     "tmpdir":          "/path/to/scratch",
     "domain_topics":   ["topic-a", "topic-b"],
@@ -44,6 +46,7 @@ _ENV_OVERRIDES = {
     "tmpdir": "BIB_RAG_TMPDIR",
     "zotero_url": "BIB_RAG_ZOTERO_URL",
     "embed_url": "BIB_RAG_EMBED_URL",
+    "embed_model": "BIB_RAG_EMBED_MODEL",
 }
 
 
@@ -100,9 +103,13 @@ def write_starter(data_root: str, library: str, domain: str = "") -> Path:
         "_comment": ("Per-library machine/model settings. Resolution: env var > "
                      "this file > toolkit default. Never put secrets here."),
         "settings": {
-            # "classify_model": "/path/to/local-model.gguf",
-            # "llm_url": "http://localhost:11434/v1",
-            # "llm_model": "glm-5.2:cloud",
+            # Fill these in (see AGENTS.md) or edit by hand.
+            # Env vars override this file.
+            # "embed_url": "http://localhost:8081/v1/embeddings",
+            # "embed_model": "bge-m3",
+            # "llm_url": "http://localhost:5016/v1",
+            # "llm_model": "qwen4-35b",
+            # "classify_model": "qwen4-35b",
             # "bib_path": "/path/to/My Library.bib",
             # "tmpdir": "/path/to/scratch",
             # "domain_topics": ["topic-a", "topic-b"]

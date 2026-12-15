@@ -31,3 +31,10 @@ build/
 
 # Runtime ledgers (append-only local state, not source)
 claim_ledger.jsonl
+
+# Local editor/refactor backups and scratch analysis dirs
+*.bak-*
+*.bak_*
+.lab/
+autoresearch_lab/
+README.old.md

@@ -24,9 +24,12 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/Disk_bot/RAG/bib_rag")        # for `import src.*`
-sys.path.insert(1, "/Disk_bot/RAG/bib_rag/src")   # for flat src imports
-os.environ.setdefault("BIB_RAG_HOME", "/Disk_bot/RAG")
+from pathlib import Path as _Path
+_REPO = _Path(__file__).resolve().parent.parent
+_RAG_HOME = _REPO.parent
+sys.path.insert(0, str(_REPO))                 # for `import src.*`
+sys.path.insert(1, str(_REPO / "src"))         # for flat src imports
+os.environ.setdefault("BIB_RAG_HOME", str(_RAG_HOME))
 os.environ.setdefault("BIB_RAG_KB_NAME", "eph_rag")
 
 
@@ -179,7 +182,7 @@ def main():
                  "meta": {"n_pairs": n, "base_rate": pos / max(tot, 1),
                           "source": a.fit}}
         out = a.out or os.path.join(
-            os.environ.get("BIB_RAG_HOME", "/Disk_bot/RAG"),
+            os.environ.get("BIB_RAG_HOME", str(_RAG_HOME)),
             "bib_rag", "data", "cal_curve.json")
         json.dump(curve, open(out, "w", encoding="utf-8"), indent=1)
         print(f"fitted on {n} scored entries (base rate {pos/max(tot,1):.3f})")
@@ -187,7 +190,7 @@ def main():
         print("->", out)
     if a.report:
         curve = json.load(open(
-            os.path.join(os.environ.get("BIB_RAG_HOME", "/Disk_bot/RAG"),
+            os.path.join(os.environ.get("BIB_RAG_HOME", str(_RAG_HOME)),
                          "bib_rag", "data", "cal_curve.json"),
             encoding="utf-8"))
         thrs = [float(x) for x in a.thresholds.split(",")]

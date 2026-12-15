@@ -18,15 +18,16 @@ from typing import List, Optional
 
 import requests
 
+try:  # bib_rag-package-try
+    from .service_probe import (auth_headers as _auth_headers,
+                               extract_embedding as _extract_embedding)
+except ImportError:  # flat (loose-script mode)
+    from service_probe import (auth_headers as _auth_headers,
+                              extract_embedding as _extract_embedding)
+
 
 def _embed_url() -> str:
-    """Embedding endpoint: env override > kb_config (toolkit default).
-
-    2026-12-14: env-first so the qwen3 migration (collections *_papers_qwen3,
-    embed service :5017) can be driven per-session via BIB_RAG_EMBED_URL
-    without editing shared code; the previous kb_config-first order made the
-    documented env-override tier (library_config._ENV_OVERRIDES) dead code.
-    """
+    """Embedding endpoint: env override > kb_config (toolkit default)."""
     env_url = os.environ.get("BIB_RAG_EMBED_URL")
     if env_url:
         return env_url
@@ -40,22 +41,53 @@ def _embed_url() -> str:
         return "http://localhost:8081/v1/embeddings"
 
 
-def embed_query(text: str, timeout: int = 30) -> Optional[List[float]]:
-    """Embed query text via llama-server bge-m3, L2-normalized.
-
-    Returns the vector on success, None on any failure (the toolkit's callers
-    already treat None as "retrieval unavailable" and degrade loudly).
-    """
+def _embed_model() -> str:
+    """Embedding model name: BIB_RAG_EMBED_MODEL > config.json > bge-m3."""
+    env_model = os.environ.get("BIB_RAG_EMBED_MODEL")
+    if env_model:
+        return env_model
     try:
+        try:
+            from .kb_config import get_config
+        except ImportError:  # flat (loose-script mode)
+            from kb_config import get_config
+        return get_config().get("embed_model") or "bge-m3"
+    except Exception:
+        return "bge-m3"
+
+
+def embed_query(text: str, timeout: int = 30) -> Optional[List[float]]:
+    """Embed query text via the configured OpenAI-compatible embed endpoint.
+
+    Works with llama-server, Ollama, vLLM and hosted embedding APIs; returns an
+    L2-normalized vector on success, None on any failure (callers degrade).
+    """
+    url = _embed_url()
+    model = _embed_model()
+    try:
+        headers = {"Content-Type": "application/json",
+                   **_auth_headers("BIB_RAG_EMBED_API_KEY")}
         resp = requests.post(
-            _embed_url(),
-            headers={"Content-Type": "application/json"},
-            json={"input": text, "model": "bge-m3"},
+            url,
+            headers=headers,
+            json={"input": text, "model": model},
             timeout=timeout,
         )
-        emb = resp.json()["data"][0]["embedding"]
+        status = getattr(resp, "status_code", 200)
+        if status >= 400:
+            detail = ""
+            try:
+                detail = (getattr(resp, "text", "") or "").strip()[:200]
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {status}" + (f": {detail}" if detail else ""))
+        emb = _extract_embedding(resp.json())
+        if not emb:
+            raise RuntimeError("response contained no embedding vector")
         norm = sum(x * x for x in emb) ** 0.5
         return [x / norm for x in emb] if norm > 0 else emb
     except Exception as e:
         print(f"❌ Embedding failed: {e}")
+        print(f"   → endpoint: {url} (model: {model})")
+        print("   → No embedding service? See AGENTS.md / GUIDE.md § Prerequisites")
         return None

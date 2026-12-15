@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, '/Disk_bot/RAG/bib_rag/src')
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 # agent_tools imports agent_nodes which uses relative imports, so it only
 # loads in PACKAGE mode (src.agent_tools). Put the repo root on the path too

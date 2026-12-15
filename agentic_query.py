@@ -37,29 +37,27 @@ from src.agent_tools import create_tools
 def create_llm():
     """Create LLM client for agentic RAG.
 
-    GPU guard (src/gpu_guard.py): if the local vLLM GPU (:5015) is saturated,
+    GPU guard (src/gpu_guard.py): if the local vLLM GPU (:5016) is saturated,
     route to the cloud gateway (:11434) instead. Env switches:
         BIB_RAG_GPU_GUARD=0    force local, skip the probe
         BIB_RAG_FORCE_CLOUD=1  force cloud
     Explicit LLM_URL/LLM_MODEL env vars still win over the guard (unchanged).
 
-    Default when GPU is free: local Qwen3.8-27B via vLLM :5015 (supports
-    function calling + JSON mode, 262k ctx). Cloud fallback: glm-5.2:cloud.
+    Default when GPU is free: local Qwen4-35B via vLLM :5016 (supports
+    function calling + JSON mode, 655k ctx). Cloud fallback: glm-5.3-flash:cloud.
     NOTE: kimi-k3:cloud is a pure reasoning model — its function calling and
     structured output fail through the OpenAI-compat gateway endpoint. Use
-    glm-5.2 or deepseek-v4-flash instead.
-    To fall back to local Qwen3.8-27B, set LLM_URL=http://localhost:5015/v1
+    glm-5.3 or deepseek-v4-flash instead.
+    To use a local llama-server GGUF, set LLM_URL=http://localhost:5016/v1
     and LLM_MODEL=/path/to/model.gguf
     """
-    from src.gpu_guard import pick_llm
-
-    if os.environ.get("LLM_URL") or os.environ.get("LLM_MODEL"):
-        # Explicit env vars win — guard never overrides an explicit choice.
-        llm_url = os.environ.get("LLM_URL", "http://localhost:5015/v1")
-        model_name = os.environ.get("LLM_MODEL", "qwen38-27b-2x256k")
-        note = "explicit LLM_URL/LLM_MODEL env"
-    else:
-        llm_url, model_name, note = pick_llm()
+    # Resolution: explicit env > library config.json > GPU-guard local/cloud
+    # route. Shared with evaluate/eval_faithfulness.
+    try:
+        from src.llm_endpoint import resolve_llm
+    except ImportError:
+        from llm_endpoint import resolve_llm
+    llm_url, model_name, note = resolve_llm()
     print(f"🧭 LLM route: {model_name} @ {llm_url}  [{note}]", file=sys.stderr)
     api_key = os.environ.get("LLM_API_KEY", "not-required")
 
@@ -80,8 +78,14 @@ def create_llm():
     # answer-first (measured: 8192 wasted tokens → 1918, finish=stop).
     # Env kill-switch: LLM_ENABLE_THINKING=1 restores thinking mode.
     extra = {}
+    # Local vLLM Qwen models default to thinking mode, which leaks reasoning
+    # text into `content` (or exhausts the budget on abliterated merges).
+    # Cloud gateway models don't need the llama-server/vLLM-specific kwarg,
+    # so only local vLLM ports receive it. Env kill-switch:
+    # LLM_ENABLE_THINKING=1 restores thinking mode.
+    is_local_vllm = (":5015" in llm_url or ":5016" in llm_url)
     if (os.environ.get("LLM_ENABLE_THINKING", "0") != "1"
-            and "5015" in llm_url and not model_name.endswith(".gguf")):
+            and is_local_vllm and not model_name.endswith(".gguf")):
         extra = {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
 
     return ChatOpenAI(

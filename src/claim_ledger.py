@@ -71,7 +71,6 @@ STATUS_LABELS = {
 CONFIDENCE_LEVELS = {"strong", "moderate", "weak"}
 
 CLAIM_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-CLAIM_REF_RE = re.compile(r"\[\[claim:([A-Za-z0-9_.-]+)\]\]")
 PMID_RE = re.compile(r"^\d{6,9}$")
 DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.IGNORECASE)
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -360,11 +359,6 @@ def persist(claims: List[dict], ledger_path: Optional[str] = None,
 # ════════════════════════════════════════════════════════════════════════
 
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
-
-
-def extract_claim_refs(answer: str) -> List[str]:
-    """Find [[claim:...]] anchors in an answer body (VB-style)."""
-    return sorted(set(CLAIM_REF_RE.findall(answer)))
 
 
 # ── Numeric claim re-check (Feature 2 / governance checklist L3) ─────────

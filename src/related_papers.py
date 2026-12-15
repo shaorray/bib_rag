@@ -107,10 +107,6 @@ def _lead_text(content: str, max_words: int = 600) -> str:
     return " ".join(w[:max_words])
 
 
-def _parent_key(source: str) -> str:
-    return source[:-3] + "_md" if source.endswith(".md") else source + "_md"
-
-
 def parent_text(source: str) -> str:
     store = _CFG["parent_store_dir"]
     stem = source[:-3] if source.endswith(".md") else source
@@ -146,12 +142,24 @@ def embed_texts(texts: Dict[str, str], cache_path: Optional[Path]) -> Dict[str, 
     todo = {k: v for k, v in texts.items() if v and k not in old}
     if todo:
         import requests
+        try:
+            from .service_probe import auth_headers as _auth
+        except ImportError:
+            try:
+                from service_probe import auth_headers as _auth
+            except ImportError:
+                def _auth(*_a, **_k):
+                    return {}
         keys = list(todo)
         vecs = []
+        embed_model = _CFG.get("embed_model", "bge-m3")
         for i in range(0, len(keys), 256):
             batch = [texts[k] for k in keys[i:i + 256]]
-            r = requests.post(_CFG["embed_url"],
-                              json={"input": batch, "model": "bge-m3"}, timeout=300)
+            r = requests.post(
+                _CFG["embed_url"],
+                headers={"Content-Type": "application/json",
+                         **_auth("BIB_RAG_EMBED_API_KEY")},
+                json={"input": batch, "model": embed_model}, timeout=300)
             vecs.extend(d["embedding"] for d in r.json()["data"])
         for k, v in zip(keys, vecs):
             old[k] = v
