@@ -23,6 +23,35 @@ which defaults to `llm_model`). API keys are **never** put in `config.json`:
 export them (`LLM_API_KEY`, `BIB_RAG_EMBED_API_KEY`) or write KEY=VALUE lines
 to `~/.config/bib_rag/env` (mode `600`), which the toolkit loads automatically.
 
+## Domain library rules (data-only + minimal — Occam's razor)
+
+A `<name>_rag/` folder is a **data folder, not a code workspace**. Agents must
+not generate `src/`, `scripts/`, helper `.py`/`.sh`/`.ipynb` files, or forked
+copies of bib_rag code inside it.
+
+Allowed top-level entries only:
+`chroma_db_new/`, `parent_store/`, `parent_store_disabled/`, `data/`,
+`outputs/`, `md/`, `autoresearch/` (tool-generated), `config.json`,
+`LIBRARY.md`, `CONTEXT.md`.
+
+1. **One toolkit, many data libraries.** Reusable logic belongs in bib_rag
+   (`src/` or `scripts/`) once, parameterized by `config.json` / env / CLI.
+   Never write per-library scripts to patch, wrap, or duplicate toolkit logic.
+2. **Domain adaptation is data/config only:** `config.json` (`domain_topics`,
+   model/collection settings, paths), `CONTEXT.md` (glossary/taxonomy), `md/`
+   and indexes. No code files.
+3. **Keep artifacts in their lane.** Generated reports/tag CSVs go to
+   `outputs/`; checkpoints/logs to `data/`. One-off scripts run outside the
+   library and are deleted afterwards. No backups (`*.bak*`, `*.tar.gz`), old
+   Chroma dirs, or stray docs/PDFs in the library root.
+4. **Remediate messy libraries:** move genuinely reusable code into bib_rag
+   (with tests); delete one-off scripts and stale backups; keep only the
+   standard layout above.
+5. **Verify:** `python3 -B scripts/doctor.py --json` → `library_hygiene` must
+   be `OK`. The check flags non-standard top-level entries and any code files
+   inside the library; do not silence it by moving scripts elsewhere inside
+   the same library.
+
 ## Step 1 — Inspect the machine
 
 Use the interpreter that has `requirements.txt` installed (often
@@ -167,11 +196,14 @@ Must list the configured `llm_model` (if you configured one).
 
 ```bash
 python3 -B scripts/doctor.py --json
+python3 -B scripts/doctor.py --smoke      # toolkit-only end-to-end smoke test
 ```
 
 Look for `endpoint_embed` status `OK`; `endpoint_llm` should be `OK` too if a
 chat LLM is configured (otherwise a WARN is expected and optional for plain
-search).
+search). `--smoke` runs an isolated temp-library test (syntax + module imports
++ demo index/query via a fake embedding server), so it needs no live models and
+never touches the active library.
 
 4. **Demo smoke test** (bundled synthetic note; embedding-only path)
 

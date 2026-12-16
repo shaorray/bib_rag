@@ -38,6 +38,9 @@ Checks (all zero-LLM, mostly offline):
     C8  endpoints          — embed/LLM URLs configured and probed (unless
                              --skip-network; unreachable = WARN with remedy)
     C9  built indexes      — FTS + reference graph built at all (INFO if not)
+    C10 library hygiene    — library folder is data-only: flags non-standard
+                             top-level entries and code files (src/, scripts/,
+                             *.py) with a minimalism remedy
 
 Usage:
     python3 scripts/doctor.py                 # all checks, text report
@@ -46,6 +49,7 @@ Usage:
     python3 scripts/doctor.py --skip-network  # fully offline run
     python3 scripts/doctor.py --doi-report    # also write DOI issue list
     python3 scripts/doctor.py --dup-report    # also write duplicate-paper list
+    python3 scripts/doctor.py --smoke         # isolated end-to-end smoke test
 Exit code: number of FAILs (0 = healthy), WARN/INFO don't fail.
 """
 from __future__ import annotations
@@ -1494,6 +1498,74 @@ def check_built_indexes(cfg: dict) -> List[CheckResult]:
 
 
 # ---------------------------------------------------------------------------
+# C10 — library hygiene (data-only minimialism rule)
+# ---------------------------------------------------------------------------
+
+_LIBRARY_ALLOWED_TOP = frozenset({
+    "chroma_db_new", "parent_store", "parent_store_disabled", "data",
+    "outputs", "md", "autoresearch",
+    "config.json", "LIBRARY.md", "CONTEXT.md",
+})
+_LIBRARY_CODE_SUFFIXES = frozenset({
+    ".py", ".pyw", ".sh", ".bash", ".zsh", ".js", ".ts", ".rb", ".pl",
+    ".r", ".ipynb",
+})
+
+
+def check_library_hygiene(cfg: dict) -> List[CheckResult]:
+    """Enforce the data-only library rule (AGENTS.md § Domain library rules).
+
+    Flags (a) non-standard top-level entries (scripts/, src/, backups, old
+    Chroma dirs, stray docs/PDFs) and (b) any code files anywhere inside the
+    library. A library should contain data + config only; reusable code lives
+    in the bib_rag toolkit.
+    """
+    root = cfg.get("data_root") or cfg.get("kb_root") or ""
+    if not root or not os.path.isdir(root):
+        return [CheckResult("library_hygiene", WARN,
+                            f"library root missing: {root or '(unset)'}")]
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError as e:
+        return [CheckResult("library_hygiene", WARN,
+                            f"cannot list library root {root}: {e}")]
+    unexpected = [name for name in entries if name not in _LIBRARY_ALLOWED_TOP]
+    code_files: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for fname in sorted(filenames):
+            if os.path.splitext(fname)[1].lower() in _LIBRARY_CODE_SUFFIXES:
+                code_files.append(os.path.relpath(
+                    os.path.join(dirpath, fname), root))
+
+    if not unexpected and not code_files:
+        return [CheckResult(
+            "library_hygiene", OK,
+            f"data-only: {len(entries)} top-level entries, no code files")]
+
+    parts = []
+    if unexpected:
+        parts.append(f"{len(unexpected)} non-standard top-level item(s)")
+    if code_files:
+        parts.append(f"{len(code_files)} code file(s)")
+    details = []
+    if unexpected:
+        details.append("non-standard top-level: " + ", ".join(unexpected[:15])
+                       + (" ..." if len(unexpected) > 15 else ""))
+    if code_files:
+        details.append("code files: " + ", ".join(code_files[:12])
+                       + (" ..." if len(code_files) > 12 else ""))
+    return [CheckResult(
+        "library_hygiene", WARN,
+        "library is not data-only: " + ", ".join(parts),
+        remedy="keep <name>_rag data-only: move reusable code into bib_rag/src "
+               "or bib_rag/scripts, delete one-off scripts/backups; only "
+               "standard dirs + config.json/LIBRARY.md/CONTEXT.md "
+               "(AGENTS.md § Domain library rules)",
+        details=details)]
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -1508,6 +1580,7 @@ def run_doctor(skip_network: bool = False, strict: bool = False,
     checks: List[Callable] = [
         lambda: check_built_indexes(cfg),
         lambda: check_endpoints(cfg, probe=not skip_network),
+        lambda: check_library_hygiene(cfg),
         lambda: check_parent_store(cfg),
         lambda: check_index_drift(cfg, strict),
         lambda: check_reference_graph(cfg),
@@ -1531,6 +1604,282 @@ def run_doctor(skip_network: bool = False, strict: bool = False,
                 fn.__name__ if hasattr(fn, "__name__") else "check", WARN,
                 f"check itself failed: {type(e).__name__}: {e}"))
     return [r.demote_if_noise(strict) for r in results]
+
+
+# ---------------------------------------------------------------------------
+# Isolated end-to-end smoke test (--smoke)
+# ---------------------------------------------------------------------------
+
+_SMOKE_DEMO_QUERY = "Why is the demo spectrometer calibrated at 532 nm?"
+
+
+def _smoke_vec(text: str, dim: int = 32) -> list:
+    """Deterministic bag-of-words embedding for the fake smoke server."""
+    import hashlib
+    import math
+    v = [0.0] * dim
+    for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        h = int(hashlib.md5(tok.encode()).hexdigest()[:8], 16)
+        v[h % dim] += 1.0
+    norm = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / norm for x in v]
+
+
+def _make_smoke_handler():
+    from http.server import BaseHTTPRequestHandler
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.rstrip("/") in ("/v1/models", "/models"):
+                self._send(200, {"data": [{"id": "smoke-embed"},
+                                          {"id": "smoke-chat"}]})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                req = {}
+            if self.path.rstrip("/") == "/v1/embeddings":
+                inp = req.get("input")
+                texts = inp if isinstance(inp, list) else [inp]
+                self._send(200, {"data": [
+                    {"index": i, "embedding": _smoke_vec(str(t))}
+                    for i, t in enumerate(texts)]})
+            elif self.path.rstrip("/") == "/v1/chat/completions":
+                self._send(200, {"choices": [{"message": {"content": "OK"}}]})
+            else:
+                self._send(404, {"error": "not found"})
+    return _Handler
+
+
+def _smoke_run(cmd, env, timeout=120, cwd=None):
+    import subprocess
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env, cwd=cwd)
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except Exception as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+
+
+def run_smoke() -> List[CheckResult]:
+    """Run an isolated end-to-end smoke test in a temp library.
+
+    Exercises: syntax of all toolkit Python files, importing every module
+    (src/, scripts/, scripts/metadata/ + root CLIs) and CLI command paths,
+    indexing examples/demo_paper.md against a fake in-process embedding
+    endpoint, querying it back, and running doctor on the temp library.
+    Never touches the active library or live model services.
+    """
+    import shutil
+    import tempfile
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    demo = os.path.join(repo, "examples", "demo_paper.md")
+    tmp = tempfile.mkdtemp(prefix="bib_rag_smoke_")
+    root = os.path.join(tmp, "smoke_rag")
+    results: List[CheckResult] = []
+    server = None
+    try:
+        for d in ("chroma_db_new", "parent_store", "parent_store_disabled",
+                  "data", "outputs", "md"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_smoke_handler())
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}/v1"
+        with open(os.path.join(root, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"library": "smoke_rag", "settings": {
+                "collection": "smoke_papers",
+                "embed_url": base + "/embeddings",
+                "embed_model": "smoke-embed",
+                "llm_url": base,
+                "llm_model": "smoke-chat",
+            }}, f)
+        for fn in ("LIBRARY.md", "CONTEXT.md"):
+            with open(os.path.join(root, fn), "w", encoding="utf-8") as f:
+                f.write(f"# smoke {fn}\n")
+        env = dict(os.environ)
+        env.update({
+            "BIB_RAG_ROOT": root,
+            "BIB_RAG_KB_NAME": "smoke_rag",
+            "BIB_RAG_COLLECTION": "smoke_papers",
+            "BIB_RAG_EMBED_URL": base + "/embeddings",
+            "BIB_RAG_EMBED_MODEL": "smoke-embed",
+            "LLM_URL": base,
+            "LLM_MODEL": "smoke-chat",
+            "RERANK": "0",
+            # isolate from any user ~/.config/bib_rag/env overrides
+            "BIB_RAG_ENV_FILE": os.path.join(tmp, "no_env_file"),
+        })
+        env.pop("BIB_RAG_EMBED_URL_RAW", None)
+
+        # 1. syntax check (ast.parse; writes no pycache)
+        syntax_code = r"""
+import ast, json
+from pathlib import Path
+root = Path.cwd()
+files = (sorted((root / "src").rglob("*.py"))
+         + sorted((root / "scripts").rglob("*.py"))
+         + [root / "agentic_query.py", root / "add_papers.py"])
+bad = []
+for p in files:
+    try:
+        ast.parse(p.read_text(encoding="utf-8", errors="ignore"), filename=str(p))
+    except SyntaxError as e:
+        bad.append(f"{p.relative_to(root)}:{e.lineno}: {e.msg}")
+print(json.dumps({"files": len(files), "bad": bad}))
+"""
+        rc, out, err = _smoke_run(
+            [sys.executable, "-B", "-c", syntax_code], env, timeout=60, cwd=repo)
+        try:
+            syn = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+        except Exception:
+            syn = {}
+        if rc == 0 and syn and not syn.get("bad"):
+            results.append(CheckResult(
+                "smoke_syntax", OK,
+                f"{syn.get('files', '?')} Python files parse cleanly"))
+        else:
+            results.append(CheckResult(
+                "smoke_syntax", FAIL, "syntax check failed",
+                details=(syn.get("bad") or [])[:10]
+                + ([] if syn else [f"rc={rc} {err[-300:]}"[:500]])))
+
+        # 2. import every module + verify CLI command targets exist
+        import_code = r"""
+import contextlib, importlib, io, json, sys
+from pathlib import Path
+root = Path.cwd()
+for p in (root / "src", root / "scripts", root / "scripts" / "metadata", root):
+    sys.path.insert(0, str(p))
+mods = []
+for d in ("src", "scripts", "scripts/metadata"):
+    for p in sorted((root / d).glob("*.py")):
+        if p.name == "__init__.py":
+            continue
+        mods.append(("src." + p.stem) if d == "src" else p.stem)
+mods.extend(["agentic_query", "add_papers"])
+fails = []
+with contextlib.redirect_stdout(io.StringIO()), \
+     contextlib.redirect_stderr(io.StringIO()):
+    for m in mods:
+        try:
+            importlib.import_module(m)
+        except Exception as e:
+            fails.append(f"{m}: {type(e).__name__}: {e}")
+    missing_cmds = []
+    try:
+        import cli
+        missing_cmds = [k for k, v in cli.COMMANDS.items()
+                        if not (root / v).exists()]
+    except Exception as e:
+        fails.append(f"cli: {type(e).__name__}: {e}")
+print(json.dumps({"total": len(mods), "fails": fails,
+                  "missing_cmds": missing_cmds}))
+"""
+        rc, out, err = _smoke_run(
+            [sys.executable, "-B", "-c", import_code], env,
+            timeout=180, cwd=repo)
+        try:
+            info = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+        except Exception:
+            info = {}
+        imp_ok = (rc == 0 and bool(info) and not info.get("fails")
+                  and not info.get("missing_cmds"))
+        if imp_ok:
+            results.append(CheckResult(
+                "smoke_imports", OK,
+                f"imported {info.get('total', '?')} modules; "
+                f"all CLI command paths exist"))
+        else:
+            details = list((info.get("fails") or [])[:10])
+            if info.get("missing_cmds"):
+                details.append(f"missing CLI targets: {info['missing_cmds']}")
+            if not info:
+                details.append(f"probe output unreadable (rc={rc}): "
+                               f"{(err or out)[-300:]}")
+            results.append(CheckResult(
+                "smoke_imports", FAIL,
+                "module import / CLI path check failed", details=details))
+
+        # 3. index the demo note against the fake embedding endpoint
+        rc, out, err = _smoke_run(
+            [sys.executable, "-B",
+             os.path.join(repo, "src", "index_single_paper.py"), demo],
+            env, timeout=120, cwd=repo)
+        index_ok = (rc == 0 and "Done!" in out and os.path.exists(
+            os.path.join(root, "chroma_db_new", "chroma.sqlite3")))
+        results.append(CheckResult(
+            "smoke_index",
+            OK if index_ok else FAIL,
+            "indexed examples/demo_paper.md into isolated library"
+            if index_ok else "demo indexing failed",
+            details=[] if index_ok else [(out + err)[-500:]]))
+
+        # 4. query it back (embedding/BM25 path; no LLM/reranker needed)
+        rc, out, err = _smoke_run(
+            [sys.executable, "-B",
+             os.path.join(repo, "src", "query_bib_rag.py"),
+             _SMOKE_DEMO_QUERY, "--top", "3",
+             "--no-expand", "--no-distill"],
+            env, timeout=120, cwd=repo)
+        query_ok = (rc == 0 and "Found" in out
+                    and "Calibration of the Demo Spectrometer" in out)
+        results.append(CheckResult(
+            "smoke_query",
+            OK if query_ok else FAIL,
+            "query returned demo passages" if query_ok
+            else "demo query failed",
+            details=[] if query_ok else [(out + err)[-500:]]))
+
+        # 5. doctor itself on the isolated library
+        rc, out, err = _smoke_run(
+            [sys.executable, "-B",
+             os.path.join(repo, "scripts", "doctor.py"),
+             "--skip-network", "--json"],
+            env, timeout=120, cwd=repo)
+        try:
+            data = json.loads(out) if out.strip() else {}
+        except Exception:
+            data = {}
+        checks = data.get("checks") or []
+        hygiene = next((c for c in checks
+                        if c.get("name") == "library_hygiene"), None)
+        doc_ok = (rc == 0 and hygiene is not None
+                  and hygiene.get("status") == OK)
+        results.append(CheckResult(
+            "smoke_doctor",
+            OK if doc_ok else FAIL,
+            "doctor passes on isolated library" if doc_ok
+            else "doctor self-check failed",
+            details=[] if doc_ok else [
+                f"rc={rc} hygiene={hygiene!r} tail={(out + err)[-300:]}"]))
+        return results
+    finally:
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def format_report(results: List[CheckResult], strict: bool) -> str:
@@ -1573,8 +1922,25 @@ def main():
                          "change no parent file")
     ap.add_argument("--crossref-limit", type=int, default=0, metavar="N",
                     help="stop after N duplicate-DOI groups (smoke tests)")
+    ap.add_argument("--smoke", action="store_true",
+                    help="run an isolated end-to-end smoke test in a temp "
+                         "library with a fake embedding server (no live "
+                         "models, active library untouched)")
     argv = parse_kb_arg()
     args = ap.parse_args(argv)
+    if args.smoke:
+        results = run_smoke()
+        n_fail = sum(1 for r in results if r.status == FAIL)
+        if args.json:
+            print(json.dumps({
+                "fails": n_fail,
+                "checks": [{"name": r.name, "status": r.status,
+                            "message": r.message, "remedy": r.remedy,
+                            "details": r.details} for r in results],
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(format_report(results, args.strict))
+        sys.exit(n_fail)
     results = run_doctor(skip_network=args.skip_network, strict=args.strict,
                          doi_report=args.doi_report,
                          dup_report=args.dup_report,

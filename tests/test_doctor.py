@@ -264,6 +264,45 @@ def test_check_duplicate_papers():
           "DOI conflict and year-gap collision NOT merged, report written")
 
 
+def test_check_library_hygiene(tmp_path):
+    """C10: library must be data-only (standard entries, no code files)."""
+    for d in ("chroma_db_new", "parent_store", "parent_store_disabled",
+              "data", "outputs", "md", "autoresearch"):
+        (tmp_path / d).mkdir()
+    for f in ("config.json", "LIBRARY.md", "CONTEXT.md"):
+        (tmp_path / f).write_text("{}", encoding="utf-8")
+    cfg = {"data_root": str(tmp_path)}
+    res = doctor.check_library_hygiene(cfg)
+    assert len(res) == 1 and res[0].name == "library_hygiene"
+    assert res[0].status == doctor.OK, res
+
+    # Messy library: generated code + stray backups at any level → WARN.
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "helper.py").write_text("print('x')\n")
+    (tmp_path / "run_me.py").write_text("print('y')\n")
+    (tmp_path / "outputs" / "gen_script.sh").write_text("echo hi\n")
+    (tmp_path / "config.json.bak-20261215").write_text("{}")
+    (tmp_path / "stray.pdf").write_text("x")
+    res = doctor.check_library_hygiene(cfg)
+    r = res[0]
+    assert r.status == doctor.WARN, r
+    assert "non-standard top-level" in r.message and "code file" in r.message
+    assert any("src" in d or "run_me.py" in d for d in r.details)
+    assert any("helper.py" in d or "gen_script.sh" in d for d in r.details)
+    assert "AGENTS.md" in r.remedy and "data-only" in r.remedy
+    print("  ✓ library_hygiene: clean OK; stray src/code/backups flagged WARN")
+
+
+def test_smoke_vec_normalized():
+    """--smoke fake embedding vectors must be deterministic + unit-normalized."""
+    a = doctor._smoke_vec("demo spectrometer 532 nm")
+    b = doctor._smoke_vec("demo spectrometer 532 nm")
+    assert a == b and len(a) == 32 and any(a)
+    assert abs(sum(x * x for x in a) ** 0.5 - 1.0) < 1e-9
+    assert a != doctor._smoke_vec("something completely different")
+    print("  ✓ smoke fake embedding vector deterministic, unit-normalized")
+
+
 if __name__ == "__main__":
     test_doctor_offline_all_checks()
     test_doctor_detects_corruption()
@@ -271,4 +310,6 @@ if __name__ == "__main__":
     test_check_meta_quality_fullwidth_repair()
     test_meta_year_plausibility()
     test_check_duplicate_papers()
-    print("\n6/6 doctor tests passed")
+    test_check_library_hygiene()
+    test_smoke_vec_normalized()
+    print("\n8/8 doctor tests passed")

@@ -114,7 +114,9 @@ the same markdown restores it cleanly.
 - **Toolkit vs library**: code lives here; your papers, vectors, and stores
   live in self-describing library folders (`LIBRARY.md` manifest, one ChromaDB
   per domain). One command scaffolds a new library; switching is an env var —
-  never a fragile global root.
+  never a fragile global root. Libraries are **data-only** (no per-library
+  `src/`/scripts; agents follow the minimalism rules in `AGENTS.md` and
+  `doctor.py` flags violations via `library_hygiene`).
 - **Chunking respects scientific tables/figures**: captions become atomic
   parent chunks with `chunk_type` tags, so citation checks can quote the
   exact panel a claim rests on.

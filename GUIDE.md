@@ -104,6 +104,24 @@ The Chroma collection defaults to `<stem>_papers` (neuro_papers) unless you
 set `collection` in the library's `config.json` (needed for a library whose
 collection predates the convention, e.g. eph_rag uses `bib_rag_papers`).
 
+### Library minimalism rules (data-only)
+
+A `<name>_rag/` folder is **data, not code**. Allowed top-level entries are
+only `chroma_db_new/`, `parent_store/`, `parent_store_disabled/`, `data/`,
+`outputs/`, `md/`, `autoresearch/` (generated), `config.json`, `LIBRARY.md`,
+`CONTEXT.md`.
+
+- Do not create `src/`, `scripts/`, helper `.py`/`.sh`/`.ipynb` files, or
+  forked copies of bib_rag code in a library.
+- Put domain adaptation in `config.json` (`domain_topics`, model/collection
+  settings, paths) and `CONTEXT.md` (glossary/taxonomy), not new scripts.
+- Add reusable logic to bib_rag (`src/` or `scripts/`) once, parameterized by
+  config/env/CLI; run one-off scripts outside the library and delete them.
+- Reports/CSVs go in `outputs/`; checkpoints/logs in `data/`. No backups,
+  old Chroma dirs, or stray PDFs in the library root.
+- `scripts/doctor.py` reports `library_hygiene` (WARN if non-standard entries
+  or code files exist, with remediation). Full rule text: `AGENTS.md`.
+
 Safety: the script refuses to touch a directory that holds real data without a
 LIBRARY.md. Re-running a failed scaffold resumes cleanly.
 
@@ -203,6 +221,7 @@ Zotero probe):
 /usr/bin/python3.10 -B scripts/doctor.py --json         # machine-readable (dashboards/CI)
 /usr/bin/python3.10 -B scripts/doctor.py --strict       # show findings demoted as known noise
 /usr/bin/python3.10 -B scripts/doctor.py --skip-network # fully offline
+/usr/bin/python3.10 -B scripts/doctor.py --smoke        # isolated end-to-end smoke test
 /usr/bin/python3.10 -B scripts/doctor.py --doi-report /path/to/doi_issues.md
 /usr/bin/python3.10 -B scripts/doctor.py --dup-report /path/to/dup_papers.md
 /usr/bin/python3.10 -B scripts/doctor.py --kb <name>_rag   # check a non-default library

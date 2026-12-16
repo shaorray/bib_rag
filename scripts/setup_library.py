@@ -89,6 +89,17 @@ This folder contains NO code — safe to back up, move, or copy as a unit.
 | `CONTEXT.md` | Domain glossary — fill in as vocabulary solidifies |
 | `md/` | (optional) extracted markdown source papers |
 
+## Rules (data-only, minimal — see AGENTS.md)
+- Do not create `src/`, `scripts/`, helper `.py`/`.sh`/`.ipynb` files, or
+  forked copies of bib_rag code inside this library.
+- Domain adaptation belongs in `config.json` (`domain_topics`, model and
+  collection settings, paths) and `CONTEXT.md` (glossary/taxonomy), not code.
+- Reusable logic belongs in the bib_rag toolkit (`src/` or `scripts/`) once,
+  parameterized by config/env/CLI; one-off scripts live outside the library.
+- Generated reports/tag CSVs go in `outputs/`; checkpoints/logs in `data/`.
+  Keep no backups or stale Chroma dirs in the library root.
+- Verify with `scripts/doctor.py` → `library_hygiene` must be `OK`.
+
 ## Usage
     {wrapper_name} src/query_bib_rag.py "your query"
     {wrapper_name} add_papers.py /path/to/pdfs/   # PDF→md→index pipeline
