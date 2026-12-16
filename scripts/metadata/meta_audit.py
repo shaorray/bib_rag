@@ -516,7 +516,7 @@ class CrossrefClient:
             "authors": authors,
         }
 
-    # -- Batched DOI verification (borrowed from bibliometrix completeMetadata) --
+    # -- Batched DOI verification --
     # Crossref supports `filter=doi:10.a/x|doi:10.b/y` multi-DOI queries:
     # one request verifies up to ~20 DOIs instead of 20 separate works/<doi>
     # round-trips. A pre-fetch pass fills this cache before the audit loop;
@@ -788,7 +788,7 @@ class OpenAlexClient:
                 authors.append(name)
         # OpenAlex Work ID (e.g. "https://openalex.org/W2741809807" → "W2741809807"):
         # cached into meta so later audits can key by id_oa when the DOI is
-        # missing/malformed (bibliometrix completeMetadata's id_oa pattern).
+        # missing/malformed (id_oa secondary key).
         id_oa = str(d.get("id", "") or "").replace("https://openalex.org/", "")
         return {
             "doi": nd or (d.get("doi", "") or "").replace("https://doi.org/", ""),
@@ -1098,7 +1098,7 @@ class Auditor:
         if (doi_field_check == "not_found" and not crossref_resp
                 and not openalex_resp and self.openalex.enabled
                 and claimed.get("id_oa")):
-            # Second key (bibliometrix id_oa pattern): the DOI is missing/
+            # Second key (id_oa): the DOI is missing/
             # malformed but an OpenAlex Work ID was cached in a previous run —
             # figshare/truncated DOIs usually still resolve by Work ID.
             oa_id_resp = self.openalex.verify_id_oa(claimed["id_oa"])
@@ -1484,7 +1484,7 @@ class Auditor:
             source_dois["openalex_verify"] = nd
 
         # --- Source 6: OpenAlex title search (fallback channel) ---
-        # Borrowed from bibliometrix completeMetadata's OpenAlex pass: when
+        # OpenAlex title-search pass: when
         # Crossref AND PubMed came up empty (or their candidates were
         # oracle-rejected later), OpenAlex's search often still finds the
         # record — different index, different coverage (it also carries the
@@ -1798,8 +1798,8 @@ class Reporter:
 # ---------------------------------------------------------------------------
 
 def _provenance_source(r: Dict[str, Any]) -> str:
-    """Which source produced this fix (for meta_provenance, bibliometrix's
-    $ENRICH pattern: 'field:source; field:source' shown per record)."""
+    """Which source produced this fix (for meta_provenance: a compact
+    'field:source; field:source' string shown per record)."""
     if r.get("pmid_gold"):
         return "pubmed_pmid_gold"
     if r.get("doi_gold"):
@@ -1816,7 +1816,7 @@ def apply_fixes(results: List[Dict[str, Any]], parent_dir: Path,
     Only applies fixes with confidence >= min_confidence.
     Returns {applied, skipped, errors}.
 
-    Provenance (borrowed from bibliometrix completeMetadata): every applied
+    Provenance: every applied
     fix stamps `meta_provenance` — a compact 'field:source; …' string listing
     which registry supplied each biblio field, so any later reader can tell
     human-entered data from enriched data and audits can age fixes.
@@ -1844,8 +1844,8 @@ def apply_fixes(results: List[Dict[str, Any]], parent_dir: Path,
                 skipped += 1
                 continue
             # Which fields will this fix actually change? (provenance tracks
-            # what THIS run supplied, mirroring bibliometrix's fill-only
-            # semantics: only vacant cells count as filled)
+            # what THIS run supplied (fill-only semantics: only vacant cells
+            # count as filled)
             identity_fix = bool(r.get("identity_flags"))
             src = _provenance_source(r)
             changed_fields: set = set()
@@ -2021,7 +2021,7 @@ def main():
     log.info("auditing %d files (mode=%s)...", len(files),
              "apply" if args.apply else "dry-run")
 
-    # -- Batched DOI pre-fetch (borrowed from bibliometrix completeMetadata) --
+    # -- Batched DOI pre-fetch --
     # One filter query verifies ~20 claimed DOIs at once, so the per-file
     # verify_doi() in the audit loop usually hits the cache instead of making
     # a network round-trip. Includes DOI-shaped filename candidates (gold

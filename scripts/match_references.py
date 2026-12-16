@@ -13,7 +13,7 @@ Reality of the current eph_rag build (verified 2026-08-31):
   * to_title_hint is EMPTY on every raw edge (reference lists are truncated
     away at ingest; in-text citations are the only extraction source) →
     title-similarity tiers from the original plan are inapplicable; tiers
-    are adapted to surname+year evidence (documented in the report).
+    are tuned to surname+year evidence (documented in the report).
   * 17,595 edges are already verified — passed through, keys converted to
     the chroma '.md' key space.
 

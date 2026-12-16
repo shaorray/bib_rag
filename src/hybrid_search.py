@@ -2,9 +2,8 @@
 """
 hybrid_search.py — BM25 (FTS5) + dense-vector hybrid retrieval with RRF.
 
-Borrowed mechanism: DocsGPT hybrid_rag (RRF fusion, k=60) + zotero-rag-cli
-(BM25 FTS5 over local chunks) + seerai (RRF consensus k=60). See
-/Disk_bot/notes/citation_rag/ and /Disk_bot/notes/zotero_RAG/.
+Hybrid retrieval design: dense-vector ranking is fused with BM25 (FTS5) via
+Reciprocal Rank Fusion (RRF, k=60).
 
 Why: bib_rag's retrieval was dense-only (bge-m3). Gene symbols / receptor
 names (Ephb1, ephrin-B1, Mab21l2) are strong LEXICAL signals that embedding
@@ -54,7 +53,7 @@ except ImportError:  # direct script execution (scripts/build_fts_index.py)
     except ImportError:  # flat (loose-script mode)
         import chunking
 
-# RRF constant (k=60 is the literature standard, used by DocsGPT/seerai).
+# RRF constant (k=60 is the literature standard).
 # Env-tunable for A/B ablation (eval harness sets env before import).
 RRF_K = int(os.environ.get("RRF_K", "60"))
 
@@ -64,8 +63,7 @@ _FTS_BAD = re.compile(r'["\^{}()\[\]*:]')
 # CJK ranges: unified ideographs + kana + compatibility ideographs.
 # Chinese/Japanese text has no spaces, so FTS5's unicode61 tokenizer indexes a
 # whole CJK run as ONE token — "轴突导向" never matches "轴突导向因子".
-# Fix (borrowed from RAG-Assistant-for-Zotero's CJK char-level BM25, see
-# /Disk_bot/notes/zotero_RAG/03): index a bigram-segmented copy of the text in
+# CJK fix: index a bigram-segmented copy of the text in
 # a separate `cjk_text` column; queries are likewise cut into bigrams.
 _CJK_RE = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+')
 

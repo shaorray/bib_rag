@@ -2,9 +2,7 @@
 """
 distill.py — Per-document "analyst extraction" stage for bib_rag retrieval.
 
-Borrowed mechanism (Khoj `extract_relevant_info` / `extract_relevant_summary`,
-see github.com/khoj-ai/khoj src/khoj/routers/helpers.py + processor/
-conversation/prompts.py): after retrieval, instead of shoving raw chunks
+Per-document analyst extraction: after retrieval, instead of shoving raw chunks
 straight into the answering LLM, a "professional analyst" model reads each
 retrieved passage WITH the target query and extracts only the information
 that answers it — and is instructed to QUOTE VERBATIM, so every extracted
@@ -22,10 +20,9 @@ Relationship to existing stages:
   → DISTILL              (what in them)      ← this module
   → synthesize           (the answer)       ← agent / writer
 
-Domain adaptation vs Khoj: Khoj's extractor returns prose summaries. For an
-academic corpus the answer-bearing unit is often a claim sentence or a
-result statement, so the prompt asks for verbatim claim spans (with the
-sentence kept intact), not a paraphrase.
+Domain rationale: for an academic corpus the answer-bearing unit is often a
+claim sentence or a result statement, so the prompt asks for verbatim claim
+spans (with the sentence kept intact), not a paraphrase.
 
 Contract:
     distill_hits(query, hits, ...) -> List[dict]
@@ -86,7 +83,7 @@ def _llm_endpoint() -> tuple[str, str]:
 
 
 
-# ─── prompt (adapted from Khoj system_prompt_extract_relevant_information) ──
+# ─── analyst extraction prompt ───────────────────────────────────────────────
 SYSTEM_PROMPT = """You are a meticulous research analyst extracting evidence from a scientific paper.
 
 You will be given a <target_query> and a <document> passage taken directly from one paper. \

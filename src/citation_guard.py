@@ -2,18 +2,16 @@
 """
 citation_guard.py — Deterministic citation verification for bib_rag answers.
 
-Borrowed mechanisms (see /Disk_bot/notes/citation_rag/):
-  1. WHITELIST  (paper-qa)   — every cited source must be one of the parent
-                               chunks actually retrieved this session. A
-                               citation not in the whitelist is DROPPED, not
-                               merely flagged (deterministic post-processing,
-                               no LLM self-discipline required).
-  2. SUBSTRING  (LumiCite)   — each claim sentence's quoted evidence must
-                               appear (normalized) in the cited child chunk.
-  3. LEXICAL    (citelocal-agent, cheap tier) — a claim sentence must share
-                               enough rare tokens with its cited chunk to be
-                               plausibly supported. Rare = corpus-frequency
-                               weighted (IDF-ish); stopwords excluded.
+Deterministic checks (zero-LLM):
+  1. WHITELIST  — every cited source must be one of the parent chunks
+                  actually retrieved this session. A citation not in the
+                  whitelist is DROPPED, not merely flagged (deterministic
+                  post-processing, no LLM self-discipline required).
+  2. SUBSTRING  — each claim sentence's quoted evidence must appear
+                  (normalized) in the cited child chunk.
+  3. LEXICAL    — a claim sentence must share enough rare tokens with its
+                  cited chunk to be plausibly supported. Rare = corpus-
+                  frequency weighted (IDF-ish); stopwords excluded.
 
 All checks are ZERO-LLM. The guard runs after collect_answer and rewrites the
 answer's Sources section in place. It never invents content — it can only
@@ -103,7 +101,7 @@ _SECTION_JUNK = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# Answer-side citation hygiene (P1a: borrowed from paper-qa + CogDoc)
+# Answer-side citation hygiene (P1a: inline hallucination + malformed-token cleanup)
 # ---------------------------------------------------------------------------
 # Env kill-switches (same pattern as CITATION_GUARD / BROADEN_RETRY):
 #   CITATION_GUARD_ANSWER_SIDE=0  disables inline hallucinated-citation stripping
@@ -111,13 +109,13 @@ _SECTION_JUNK = re.compile(
 
 # Trailing figure/table/panel references models append to sentences but that
 # are not part of the claim ("... (Fig. 2a)", "... (see Table S3)").
-# Borrowed from seerai grounding.ts TRAILING_REF.
+# Trailing reference cleanup.
 _TRAILING_REF_RE = re.compile(
     r"\s*\((?:see\s+)?(?:fig(?:ure)?|figs?|table|tbl|panel|suppl[a-z]*|"
     r"appendix|appx|eq(?:uation)?|ref)\.?\s*[^)]*\)\s*$", re.I)
 
-# Malformed evidence-token shapes observed in the wild (CogDoc
-# _SUSPICIOUS_EVIDENCE_TOKEN_RE + page-citation mixing). bib_rag answers use
+# Malformed evidence-token shapes (e.g., page-citation mixing).
+# bib_rag answers use
 # [n] / [PMID:x] / (Author, year) styles; a bracket token that LOOKS like an
 # evidence id but matches none of them is a hallucinated/degenerate citation.
 _MALFORMED_EVIDENCE_RE = re.compile(
@@ -134,7 +132,7 @@ _INLINE_BRACKET_RE = re.compile(r"\[\d+(?:[,;\-\s]+\d+)*\]|\[PMID:\s*\d+\]", re.
 
 
 def _normalize_strict(text: str) -> str:
-    """NFKC + full variant folding for robust matching (seerai grounding).
+    """NFKC + full variant folding for robust matching.
 
     Folds: dash variants → '-', exotic spaces → ' ', curly/guillemet/low
     quotes → ASCII, ligatures & full-width forms via NFKC, then collapses
@@ -483,8 +481,8 @@ def claim_supported_lexically(claim: str, chunk_text: str,
 
 
 # ---------------------------------------------------------------------------
-# Answer-side inline citation hygiene (P1a: paper-qa hallucination stripping +
-# CogDoc malformed-token defense, adapted to bib_rag's answer format)
+# Answer-side inline citation hygiene (inline hallucination stripping and
+# malformed-token defense, tailored to bib_rag's answer format)
 # ---------------------------------------------------------------------------
 
 def scan_malformed_citation_tokens(body: str) -> List[str]:
@@ -492,7 +490,7 @@ def scan_malformed_citation_tokens(body: str) -> List[str]:
     match no known citation shape ([n], [PMID:x], (Author, year)) — e.g.
     'e id:5', 'evidence id123', 'E1:P3' (page-number mixing), '[e12]'.
 
-    CogDoc's defense: these are degenerate citations the model invented when
+    These are degenerate citations the model invented when
     the citation format was not followed; left in place they read as garbage
     or mislead readers. Returns the list of offending token strings (raw).
     """
@@ -520,8 +518,8 @@ def strip_inline_hallucinated_citations(body: str,
                                         known_parent_ids: Set[str],
                                         parent_meta: Dict[str, dict]) -> Tuple[str, List[str]]:
     """Strip inline author-year citations from the body that reference NO
-    whitelisted parent (paper-qa: 'strip out any leftover hallucinated
-    citations').
+    whitelisted parent (strip out leftover hallucinated
+    citations).
 
     bib_rag answers cite in the body with (Author et al., year) parentheticals.
     A parenthetical is hallucinated when no retrieved parent's title/meta

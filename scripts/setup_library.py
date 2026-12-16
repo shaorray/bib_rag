@@ -110,7 +110,7 @@ This folder contains NO code — safe to back up, move, or copy as a unit.
 
 CONTEXT_MD_TEMPLATE = """# CONTEXT.md — {name} ({domain})
 
-Shared vocabulary between you and the agent (borrowed from grill-with-docs).
+Shared vocabulary between you and the agent.
 Terms here are used by writer/grill/agentic tools for this library. Add a term
 here BEFORE using it elsewhere; update in the same commit if meaning drifts.
 

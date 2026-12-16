@@ -9,14 +9,11 @@ Phase 2 hands each direction to the LLM and asks it to write down what the
 direction actually suggests as a CHECKABLE hypothesis: a claim, why the graph
 made it plausible, and — critically — what evidence would confirm or refute it.
 
-Design borrowed from:
-  - idea-generation  (3-5 diverse ideas; rate Interestingness/Feasibility/
-                      Novelty — here: Interesting/Feasible/Testable, because
-                      "novelty" is decided in Phase 3 against the corpus)
-  - novelty-assessment (harsh critic: the hypothesis must be falsifiable, not
-                      a restatement of the graph signal)
-  - autoresearch      (hypothesis-FIRST: state the expected outcome before
-                      any verification; that is what makes the loop honest)
+Design notes:
+  - 3-5 diverse hypotheses rated Interesting/Feasible/Testable (novelty is
+    decided in Phase 3 against the corpus)
+  - a falsifiable hypothesis must not be a restatement of the graph signal
+  - hypothesis-first: state the expected outcome before any verification
 
 Contract:
     formulate(direction, context="") -> Hypothesis

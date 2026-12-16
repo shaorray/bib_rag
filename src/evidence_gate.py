@@ -2,8 +2,7 @@
 """
 evidence_gate.py — Evidence sufficiency check + explicit gap reporting.
 
-Borrowed mechanism (ragent's evidence gate — see the ragent tech notes):
-before the agent settles for an answer (especially in fallback_response when
+Evidence sufficiency gate: before the agent settles for an answer (especially in fallback_response when
 iteration limits were hit), a deterministic gate checks whether each retrieval
 query actually returned evidence. The gate produces:
   1. a coverage report the fallback prompt MUST honour ("X has no evidence

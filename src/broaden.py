@@ -2,8 +2,7 @@
 """
 broaden.py — Deterministic broadening of weak search results.
 
-Borrowed mechanism (zotero-redisearch-rag should_broaden_retrieval /
-retrieve_with_broadening, see /Disk_bot/notes/zotero_RAG/09): zero-LLM
+Deterministic weakness gate: zero-LLM
 signals decide whether a retrieval was TOO WEAK to trust, and a fixed
 escalation ladder relaxes the search once. bib_rag's agent already
 re-queries on its own, but a weak-result search (2 chunks of 30 chars with

@@ -126,8 +126,8 @@ def _outline_for_prompt(nodes: list, max_chars: int = 12000) -> str:
 def paginate_outline(nodes: list, part: int = 1, budget: int = 12000) -> dict:
     """Split the outline into ~budget-char pages instead of truncating it.
 
-    Borrowed from PageIndex agent_tools._split_structure (MIT), adapted to
-    line granularity: a long document's outline can exceed what one prompt
+    Outline pagination adapted from PageIndex (MIT; see THIRD_PARTY_NOTICES.md)
+    at line granularity: a long document's outline can exceed what one prompt
     should carry, and a hard truncation silently drops the back half of the
     tree — so the LLM can never navigate there. Pagination keeps every node
     reachable; the caller walks parts until has_more is false.
@@ -175,8 +175,8 @@ _SYSTEM = (
     "Return 1-5 node ids. If nothing is relevant, return an empty list."
 )
 
-# Grounding + citation contract for answers built from tree hits. Borrowed
-# from PageIndex's LOCAL_CITATION_PROMPTS (MIT): answer only from what was
+# Grounding + citation contract for answers built from tree hits (adapted from
+# PageIndex's citation protocol, MIT; see THIRD_PARTY_NOTICES.md): answer only from what was
 # actually read, never fill a gap from general knowledge, and tag every claim
 # with the node + page span it came from so the reader can verify it.
 CITATION_PROTOCOL = """\

@@ -118,8 +118,7 @@ def count_sources(answer):
 
 
 # ---------------------------------------------------------------------------
-# Citation-faithfulness metrics (borrowed: production-rag-assistant citation
-# enforcement + rag-eval-harness citation-faithfulness; zero LLM).
+# Citation-faithfulness metrics (zero LLM).
 # Reuses citation_guard — the SAME code path that guards live answers, so
 # eval scores reflect what production actually enforces.
 # ---------------------------------------------------------------------------

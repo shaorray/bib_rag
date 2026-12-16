@@ -159,7 +159,7 @@ def search(query: str, top_k: int = 5, expand: bool = True,
     fail soft; on any failure the raw similarity order ships. Env kill-switch:
     HYBRID_SEARCH=0 restores dense-only.
 
-    Sub-query expansion (Khoj extract_questions mechanism, src/subquery.py):
+    Sub-query expansion (see src/subquery.py):
     when enabled, ONE local-LLM call decomposes `query` into ≤N one-concept
     retrieval queries; their dense pools are unioned before fusion, so the
     lexical and metadata channels still match the ORIGINAL query. Env
@@ -226,7 +226,7 @@ def search(query: str, top_k: int = 5, expand: bool = True,
     except Exception:
         out = results[:top_k]
 
-    # Analyst distillation (Khoj extract_relevant_info mechanism, src/distill.py):
+    # Analyst distillation (see src/distill.py):
     # attach a verbatim extract per hit so callers can show ONLY the
     # answer-relevant, quotable span. Fails soft — hits without an extract
     # keep their raw text. Env kill-switch: DISTILL=0.

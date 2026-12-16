@@ -2,8 +2,7 @@
 """
 reference_graph.py — Citation-graph extraction & snowballing for bib_rag.
 
-Borrowed mechanism (Corvus citation snowballing, see
-/Disk_bot/notes/citation_rag/02_Corvus.md): follow the reference lists of
+Citation-graph snowballing: follow the reference lists of
 papers to discover related work — a retrieval channel ORTHOGONAL to
 embedding/BM25 similarity.
 
@@ -911,7 +910,7 @@ def _resolve_source(graph: Dict, source_or_title: str) -> Optional[str]:
 
     DOI matching uses identifiers.normalize_doi on BOTH sides, so
     "https://doi.org/10.1016/..." in the graph metadata matches a bare
-    "10.1016/..." query (seerai identifier-normalization mechanism).
+    "10.1016/..." query.
     """
     if source_or_title in graph["papers"]:
         return source_or_title

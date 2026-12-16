@@ -2,8 +2,7 @@
 """
 bibtex_export.py — DOI → BibTeX export with missing-field completion.
 
-Borrowed mechanism (paper-qa doi_to_bibtex + format_bibtex — see the
-citation-management cross-survey notes): Crossref's official
+DOI → BibTeX export: Crossref's official
 `/transform/application/x-bibtex` endpoint renders a DOI into a full BibTeX
 entry server-side; locally we then (a) rewrite the citation key into the
 `lastname_year_firsttitleword` convention the rest of this toolkit uses,
@@ -71,7 +70,7 @@ def _env(name: str, default: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Key generation (paper-qa create_bibtex_key, adapted)
+# Key generation
 # ---------------------------------------------------------------------------
 
 def _ascii_fold(text: str) -> str:
@@ -85,7 +84,7 @@ def _ascii_fold(text: str) -> str:
 def make_bibtex_key(author_lastname: str, year: str, title: str,
                     existing: Optional[set] = None) -> str:
     """`lastname_year_firsttitleword` — Zotero/Better-BibTeX convention this
-    repo already uses in filenames. Collision → a/b/c suffix (seerai rule)."""
+    repo already uses in filenames. Collision → a/b/c suffix."""
     last = re.sub(r"[^a-zA-Z]", "", _ascii_fold(author_lastname or "unknown")).lower() or "unknown"
     y = re.sub(r"\D", "", str(year or ""))[:4] or "nd"
     # word chars incl. digits: gene names like Ephb1/EphrinB2 stay whole
@@ -103,7 +102,7 @@ def make_bibtex_key(author_lastname: str, year: str, title: str,
 
 
 # ---------------------------------------------------------------------------
-# Crossref transform endpoint (paper-qa doi_to_bibtex)
+# Crossref transform endpoint
 # ---------------------------------------------------------------------------
 
 def _crossref_transform(doi: str, mailto: str) -> Optional[str]:
@@ -172,7 +171,7 @@ def bibtex_fields(bibtex: str) -> Dict[str, str]:
 
 def _fill_missing_fields(bibtex: str, meta: Dict[str, str]) -> str:
     """Insert meta-sourced values for fields Crossref omitted
-    (paper-qa missing_replacements, string-level — no pybtex dependency)."""
+    (string-level replacement — no pybtex dependency)."""
     fields = bibtex_fields(bibtex)
     fills = []
     for field in ("author", "journal", "year", "title"):

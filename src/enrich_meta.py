@@ -200,7 +200,7 @@ _clients: Dict[str, Any] = {}
 
 
 def _get_clients():
-    """Lazy singleton CrossrefClient/PubmedClient borrowed from meta_audit."""
+    """Lazy singleton CrossrefClient/PubmedClient shared with meta_audit."""
     if "crossref" in _clients:
         return _clients
     here = Path(__file__).resolve().parent

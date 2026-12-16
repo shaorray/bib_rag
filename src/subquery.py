@@ -2,10 +2,9 @@
 """
 subquery.py — Lightweight LLM sub-query rewriting for bib_rag retrieval.
 
-Borrowed mechanism (Khoj `extract_questions`, see github.com/khoj-ai/khoj
-src/khoj/processor/conversation/prompts.py): ONE fast-model call decomposes
-the user's question into ≤N retrieval queries, each carrying ONE concept,
-explicitly forbidding boolean operators (they degrade dense retrieval).
+Sub-query decomposition: ONE fast-model call decomposes the user's question
+into ≤N retrieval queries, each carrying ONE concept, explicitly forbidding
+boolean operators (they degrade dense retrieval).
 
 Why this exists here: bib_rag already rewrites queries via the agentic
 graph (agent_nodes.rewrite_query → QueryAnalysis), but that path is
@@ -14,13 +13,10 @@ the plain CLI (`query_bib_rag.search`) and to any non-agentic caller.
 This module is the dependency-light seam: text in → queries out, no
 langgraph / no langchain.
 
-Domain adaptation (NOT a literal Khoj port):
-  - Khoj asks for who/what/where/when/why/how perspectives; that suits
-    personal notes. For an academic corpus the useful decomposition axes
-    are mechanism / entity / method / context. The prompt below uses
-    those.
-  - Khoj targets a *personal* KB and forbids boolean operators; we keep
-    that rule (BM25 channel ANDs terms, dense dilutes on long strings).
+Decomposition axes for an academic corpus: mechanism / entity / method /
+context. The prompt below uses those.
+  - Boolean operators are forbidden (the BM25 channel ANDs terms, dense
+    retrieval dilutes on long strings); emit separate queries instead.
   - Gene/receptor aliases (see CONTEXT.md): the prompt asks the model to
     emit an alias-bearing query as its OWN query rather than gluing
     aliases into every query (one concept per query).
@@ -63,7 +59,7 @@ except ImportError:  # flat (loose-script mode)
 
 
 # ─── prompt ────────────────────────────────────────────────────────────────
-# Ported in spirit from Khoj's extract_questions_system_prompt, re-aimed at
+# Query-decomposition prompt tailored to
 # an academic literature corpus. Few-shot examples are kept short on purpose:
 # a 3B-27B local model follows 3 concrete examples better than 6 verbose ones.
 SYSTEM_PROMPT = """You are a query analyst for a scientific literature search engine over papers on \

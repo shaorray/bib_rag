@@ -21,9 +21,9 @@ concrete graph structure, so every direction is auditable):
                   (authoritative but uncited inside the library) → "an
                   influential direction the corpus has neglected".
 
-Design borrowed from: idea-generation (diverse candidates, seed scoring),
-capability-evolver (deterministic, no-hallucination core), novelty-assessment
-(harsh-critic is Phase 3, not here — Phase 1 only proposes).
+Design notes: diverse candidates with deterministic seed scoring, a
+no-hallucination core, and a harsh-critic step reserved for Phase 3
+(Phase 1 only proposes).
 
 Contract:
     diverge(question, metrics, graph, n_each=..) -> List[Direction]

@@ -214,7 +214,7 @@ class ToolFactory:
         """
         Search for top-K most relevant child chunks in ChromaDB.
 
-        Hybrid retrieval (DocsGPT/seerai mechanism): dense bge-m3 results are
+        Hybrid retrieval: dense bge-m3 results are
         fused with BM25 (FTS5 index via hybrid_search.HybridIndex) using RRF
         (k=60). Gene symbols and receptor names (Myc, Notch1) are exact
         lexical signals that dense embeddings often miss; BM25 catches them.
@@ -222,8 +222,7 @@ class ToolFactory:
         silently — the agent never breaks because BM25 is missing.
         Env kill-switch: HYBRID_SEARCH=0 disables the BM25 channel.
 
-        Broadened retry (zotero-redisearch-rag mechanism, see
-        src/broaden.py): when the fused results trip a weakness signal
+        Broadened retry (see src/broaden.py): when the fused results trip a weakness signal
         (too few / too short / weak best score / narrative-starved), ONE
         automatic re-search runs with the where-filter dropped and a wider
         limit; results are prefixed with [BROADENED] + the triggering
@@ -431,7 +430,7 @@ class ToolFactory:
             return f"PARENT_RETRIEVAL_ERROR: {str(e)}"
 
     def snowball_search(self, source: str, direction: str = "forward") -> str:
-        """Citation snowballing over the reference graph (Corvus mechanism).
+        """Citation snowballing over the reference graph.
 
         forward: papers in the KB citing `source`; backward: `source`'s
         references that are in the KB. Gracefully reports when the graph
@@ -577,7 +576,7 @@ class ToolFactory:
 
     def search_tree(self, query: str, source: str = "", top: int = 3,
                     node_id: str = "", part: int = 1) -> str:
-        """Reasoning-based retrieval over a document's tree index (PageIndex mode).
+        """Reasoning-based retrieval over a document's tree index (tree mode).
 
         Vectorless: an LLM reasons down a hierarchical outline instead of
         doing embedding similarity. Best for long single documents where

@@ -2,9 +2,7 @@
 """
 retraction_watch.py — Retracted-DOI lookup against the Retraction Watch database.
 
-Borrowed mechanism (paper-qa RetractionDataPostProcessor — see the
-citation-management cross-survey notes): Crossref Labs mirrors the Retraction
-Watch database as a CSV
+Retracted-DOI lookup: Crossref Labs mirrors the Retraction Watch database as a CSV
 (https://api.labs.crossref.org/data/retractionwatch). We keep a snapshot in
 the library's data dir, extract the retracted-DOI set (both the retraction
 notice's DOI and the original paper's DOI), and expose:

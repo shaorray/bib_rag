@@ -34,7 +34,7 @@ Options:
   --dry-run         Show what would be done without executing
   --no-enrich       Skip metadata enrichment (Crossref/PubMed backfill)
   --enrich-offline  Enrichment regex-scan only, no network calls
-  --tree            Also build a PageIndex-style tree index per PDF (vectorless
+  --tree            Also build a hierarchical tree index per PDF (vectorless
                     long-doc retrieval; see src/tree_index.py)
   --tree-mode       flash (default) | standard — tree build mode
   --no-postprocess  Skip Step 3b entirely (metadata backfill + classification)
@@ -73,7 +73,7 @@ QUERY_SCRIPT = CODE_ROOT / "src" / "query_bib_rag.py"
 # is retired — it depended on SentenceTransformer which no longer imports.
 from index_single_paper import index_paper
 
-# Tree indexing (PageIndex-style, vectorless) — imported lazily in tree_step()
+# Tree indexing (hierarchical tree index, vectorless) — imported lazily in tree_step()
 # so runs without --tree pay no import cost.
 TREE_INDEX_SCRIPT = CODE_ROOT / "src" / "tree_index.py"
 
@@ -563,7 +563,7 @@ def run_build(md_files: list, batch_size: int, meta_map: dict = None) -> bool:
 # ---- Verification ----
 
 def tree_step(pdfs: list[Path], mode: str = "flash") -> dict:
-    """Build PageIndex-style tree indexes for the given PDFs (vectorless).
+    """Build hierarchical tree indexes for the given PDFs (vectorless).
 
     Runs src/tree_index.py as a subprocess so tree indexing failures never
     abort the main add pipeline. Indexes land in
@@ -700,7 +700,7 @@ def main():
     parser.add_argument("--enrich-offline", action="store_true",
                         help="Enrichment regex-scan only (no network); implies enrichment on")
     parser.add_argument("--tree", action="store_true",
-                        help="Also build a PageIndex-style tree index per PDF "
+                        help="Also build a hierarchical tree index per PDF "
                              "(vectorless long-doc retrieval; see src/tree_index.py)")
     parser.add_argument("--tree-mode", choices=["flash", "standard"], default="flash",
                         help="Tree build mode (default: flash)")
@@ -816,7 +816,7 @@ def main():
     # ---- Step 2b: Tree index (optional, vectorless long-doc retrieval) ----
     if args.tree:
         print(f"\n{'─'*70}")
-        print("Step 2b: Building tree indexes (PageIndex mode)")
+        print("Step 2b: Building tree indexes (tree mode)")
         print(f"{'─'*70}")
         tree_step(pdfs, mode=args.tree_mode)
 

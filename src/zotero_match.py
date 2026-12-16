@@ -2,10 +2,10 @@
 """
 zotero_match.py — Title-similarity & DOI verification for Zotero hits.
 
-Problem it solves (paper-qa mechanism, see /Disk_bot/notes/citation_rag/01):
-bib_rag_writer_debate.search_zotero() took items[0] from a Zotero search and
-trusted it. A fuzzy title hit with a low actual similarity produces a
-" Zhang-guan-li-dai " citation (right paper family, wrong paper). paper-qa
+Problem it solves:
+previous writer code took items[0] from a Zotero search and trusted it.
+A fuzzy title hit with a low actual similarity produces a
+" Zhang-guan-li-dai " citation (right paper family, wrong paper). This module
 verifies every citation against the source's DOI/title before allowing it.
 
 This module provides:

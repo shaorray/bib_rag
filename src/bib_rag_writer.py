@@ -7,7 +7,7 @@ bib_rag_grill.py, which had absorbed the original bib_rag_writer.py
 template mode (--no-llm) and bib_rag_writer_debate.py (--debate); both
 shims removed. Archived originals: scripts/archive_project_specific/).
 
-Two-phase workflow inspired by Matt Pocock's /grill-me + /grill-with-docs:
+Two-phase workflow (grill + write):
 
   PHASE A: GRILL  (interactive or --auto)
     Interview the user / inspect the codebase (CONTEXT.md) to lock down
@@ -48,7 +48,6 @@ Why the grill pre-step exists (lessons from the original bib_rag_writer.py):
       * Model stance: support / critique / survey?
     → narrower query → 5x more relevant retrievals → tighter paragraph.
 
-Borrowed from: https://github.com/mattpocock/skills (skills/productivity/grill-me/SKILL.md)
 """
 
 import sys, os, re, json, argparse, tempfile
@@ -256,7 +255,7 @@ def empty_spec(spec_fields) -> Dict:
 def ask_one_question(field_name: str, question: str, choices) -> Optional[str]:
     """Ask ONE question at a time. Returns chosen string or None if skipped.
     
-    Borrowed directly from grill-me: 'Ask the questions one at a time.'
+    Questions are asked one at a time.
     """
     if isinstance(choices, list):
         print(f"\n❓ {question}")
@@ -385,7 +384,7 @@ def build_scoped_query(topic: str, spec: Dict) -> str:
 
 
 def read_long_document(query: str, source: str, top: int = 3) -> List[Dict]:
-    """Read ONE long document via its tree index (PageIndex reasoning mode).
+    """Read ONE long document via its tree index (reasoning mode).
 
     Returns passage dicts in the same shape search_bib_rag yields, so the
     synthesis backends treat tree hits and vector hits identically:
@@ -577,8 +576,8 @@ def main():
     parser.add_argument("--output", help="Output file path (default: <library>/outputs/writer_<ts>.md)")
     parser.add_argument("--save-spec", help="Save the spec to this path (default: /tmp/bib_rag_grill_specs/<ts>.json)")
     parser.add_argument("--tree-source", metavar="STEM", default=None,
-                        help="Also read ONE long document by its tree index (PageIndex "
-                             "reasoning mode) — pass the tree stem from 'bibrag tree-index'. "
+                        help="Also read ONE long document by its tree index "
+                             "(reasoning mode) — pass the tree stem from 'bibrag tree-index'. "
                              "Tree passages are prepended to the vector hits before synthesis.")
     args = parser.parse_args()
 

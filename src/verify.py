@@ -75,7 +75,7 @@ STATUS_UNSUPPORTED = "unsupported"
 
 # L0 relevance threshold: retrieved chunks below this similarity are treated
 # as "no evidence" — the corpus did not really speak to the hypothesis; it
-# merely matched surface words. Borrows the calibration logic from
+# merely matched surface words. Uses the same similarity calibration as
 # broaden.py (bge-m3 cosine-ish similarity = 1/(1+dist); strong hits >0.54,
 # noise drifts toward 0.2). Without this, off-domain directions (e.g. a
 # medical-imaging method paper on an Eph question) retrieve a pile of

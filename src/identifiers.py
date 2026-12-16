@@ -2,8 +2,7 @@
 """
 identifiers.py — Canonical normalization for scholarly identifiers.
 
-Borrowed mechanism (seerai identifier normalization, see
-/Disk_bot/notes/zotero_RAG/05): DOI / arXiv / PMID strings arrive in many
+Canonical identifier normalization: DOI / arXiv / PMID strings arrive in many
 shapes — "https://doi.org/10.1016/j.ydbio.2021.01.002",
 "doi:10.1016/j.ydbio.2021.01.002", "10.1016/J.YDBIO.2021.01.002V2",
 "arXiv:2103.12345v2". Comparing them raw breaks joins between the reference

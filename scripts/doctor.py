@@ -2,15 +2,14 @@
 """
 doctor.py — Runtime self-diagnostics for the active bib_rag library.
 
-Borrowed mechanisms (see the health-check cross-survey notes):
-  - research-hub doctor.py: CheckResult dataclass with 4-level status
-    (OK/INFO/WARN/FAIL), per-check try/except isolation (one crashing check
-    never kills the run), remedy strings attached to every WARN/FAIL,
-    offline/unreachable = WARN not FAIL, --strict to surface suppressed
-    findings, exit code reflects FAIL only (CI-safe).
-  - haiku.rag doctor CLI: index-consistency checks (count parity, parent
-    resolution, near-duplicate DOI groups exported for human review) with
-    repair commands printed per failure.
+Diagnostics design:
+  - CheckResult dataclass with 4-level status (OK/INFO/WARN/FAIL), per-check
+    try/except isolation (one crashing check never kills the run), remedy
+    strings attached to every WARN/FAIL, offline/unreachable = WARN not FAIL,
+    --strict to surface suppressed findings, exit code reflects FAIL only
+    (CI-safe).
+  - Index-consistency checks (count parity, parent resolution, near-duplicate
+    DOI groups exported for human review) with repair commands printed per failure.
 
 Checks (all zero-LLM, mostly offline):
   P0 offline:
@@ -33,7 +32,7 @@ Checks (all zero-LLM, mostly offline):
     C6  disk space         — data dirs free space
   P1 network (cached 60s, rate-limit friendly):
     C7  Zotero local API   — probe with Allowed-Request header; item count
-                             vs parent_store drift (research-hub zotero_drift)
+                             vs parent_store drift
   P2 config:
     C8  endpoints          — embed/LLM URLs configured and probed (unless
                              --skip-network; unreachable = WARN with remedy)
@@ -75,7 +74,7 @@ except Exception:  # pragma: no cover - keep doctor usable without requests
     probe_embedding = probe_llm = None
 
 # ---------------------------------------------------------------------------
-# CheckResult (research-hub mechanism)
+# CheckResult
 # ---------------------------------------------------------------------------
 
 OK, INFO, WARN, FAIL = "OK", "INFO", "WARN", "FAIL"
@@ -358,7 +357,7 @@ CROSSREF_TITLE_REPORT = 0.6      # below-accept band: report, never repair
 
 
 def _doi_clients():
-    """Lazy Crossref client borrowed from meta_audit (same polite pool)."""
+    """Lazy Crossref client shared with meta_audit (same polite pool)."""
     here = os.path.dirname(os.path.abspath(__file__))
     sys.path.insert(0, os.path.join(here, "metadata"))
     from meta_audit import CrossrefClient, DEFAULT_CROSSREF_MAILTO  # noqa

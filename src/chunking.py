@@ -36,8 +36,7 @@ CHILD_CHUNK_OVERLAP = 100
 MIN_PARENT_SIZE = 200
 MAX_PARENT_SIZE = 4000
 
-# Figure/table caption atomic parents (LumiCite mechanism, see
-# /Disk_bot/notes/citation_rag/06_LumiCite.md): captions carry key claims in
+# Figure/table caption atomic parents: captions carry key claims in
 # biology papers but were previously merged into the surrounding section and
 # hard to retrieve precisely. Caption paragraphs become their OWN parents
 # with section='figure_caption' / 'table_caption' and a chunk_type tag so
@@ -238,7 +237,7 @@ def create_parent_chunks(text, source, meta):
     Figure/table captions (extract_captions) become atomic parents with
     section='figure_caption'/'table_caption' and chunk_type tag — overridable
     by the real section they live in is NOT attempted: captions are separate
-    retrieval targets (LumiCite mechanism).
+    retrieval targets.
     """
     sections = extract_sections(text)
 
@@ -281,7 +280,7 @@ def create_parent_chunks(text, source, meta):
         parents.append(parent)
 
     # Caption atomic parents — bypass MIN_PARENT_SIZE (captions are short but
-    # high-value retrieval targets; LumiCite mechanism).
+    # high-value retrieval targets).
     for cap in extract_captions(text):
         sec_name = cap['section']
         content_hash = hashlib.md5(f"{source}:{sec_name}:{cap['label']}:{cap['text'][:200]}".encode()).hexdigest()[:16]
