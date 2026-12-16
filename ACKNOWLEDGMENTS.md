@@ -1,6 +1,6 @@
 # Acknowledgments / 致谢
 
-bib_rag 是站在众多优秀开源项目的肩膀上建成的。本项目在架构与机制设计上广泛参考了以下项目——**所有借鉴均为机制/思路层面的 clean-room 重写**（在 bib_rag 域内用 Python 重新实现，适配 ChromaDB + llama-server + Zotero 本地栈），不含任何源码复制；各借鉴点在对应模块的文件头注中亦有标注。感谢这些项目的作者与社区。
+bib_rag 是站在众多优秀开源项目的肩膀上建成的。本项目在架构与机制设计上广泛参考了以下项目——**多数借鉴为机制/思路层面的 clean-room 重写**（在 bib_rag 域内用 Python 重新实现，适配 ChromaDB + llama-server + Zotero 本地栈）；**少数模块包含来自下列 MIT 许可项目的代码改编/复制，已在对应条目及源文件头注中注明，并保留原作者版权与 MIT 许可声明**（详见 `THIRD_PARTY_NOTICES.md`）。感谢这些项目的作者与社区。
 
 bib_rag 本身以 [MIT License](LICENSE) 发布。
 
@@ -10,13 +10,15 @@ bib_rag 本身以 [MIT License](LICENSE) 发布。
 
 | 项目 | 许可 | 借鉴内容 |
 |---|---|---|
-| [production-agentic-rag-course](https://github.com/DataTalksClub/production-agentic-rag-course)（Colt Steele / DataTalksClub，课程仓库） | MIT | Agentic RAG 的 LangGraph 骨架：State 图、guardrail → rewrite → retrieve → grade → generate 循环、interrupt 澄清、fallback 响应。`src/agent_nodes.py`、`src/agent_edges.py`、`src/agent_prompts.py` 的图结构与节点逻辑改编自该课程仓库的实现，替换为 ChromaDB + bge-m3 + llama-server 后端 |
+| [production-agentic-rag-course](https://github.com/DataTalksClub/production-agentic-rag-course)（Colt Steele / DataTalksClub，课程仓库） | MIT | Agentic RAG 的 LangGraph 骨架机制参考（课程仓库；审计时原链接已不可访问） |
+| [agentic-rag-for-dummies](https://github.com/GiovanniPasq/agentic-rag-for-dummies)（Giovanni Pasqualino） | MIT | Agentic RAG 的 LangGraph 实现：`src/agent_nodes.py`、`src/agent_edges.py`、`src/agent_prompts.py`、`src/agent_schemas.py`、`src/agentic_graph.py` 包含基于该仓库代码（MIT）的改编，保留原作者版权与 MIT 许可声明 |
 | [LangGraph](https://github.com/langchain-ai/langgraph) | MIT | 工作流引擎本身（作为依赖使用） |
 
 ## 引用与检索机制
 
 | 项目 | 许可 | 借鉴内容 |
 |---|---|---|
+| [TheVirtualBiotech](https://github.com/harrisongzhang/TheVirtualBiotech) | MIT | claim–evidence 对象与验证器：verified / external / unresolved 三态状态与驳回规则；`src/claim_ledger.py` 包含基于其 `src/utils/claims.py`（MIT）代码的改编，保留原作者版权与 MIT 许可声明 |
 | [paper-qa](https://github.com/Future-House/paper-qa)（FutureHouse） | Apache-2.0 | 引文白名单（answer Sources ⊆ 实际检索 parent_ids，违者确定性删除）、RetractionDataPostProcessor 的撤稿 DOI 拦截思想（`src/citation_guard.py`、`src/retraction_watch.py`）、DOI→BibTeX 导出（`src/bibtex_export.py`） |
 | [Corvus](https://github.com/YS0meone/Corvus) | MIT | 引用图雪球扩展：沿参考文献列表迭代检索（`src/reference_graph.py`） |
 | [production-rag-assistant](https://github.com/aieng-abdullah/production-rag-assistant) | MIT | 引用忠实度（faithfulness）评估指标的实现思路（`src/evaluate.py`） |
