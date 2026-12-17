@@ -23,7 +23,10 @@ Entry points (see README):
     eph-rag / geo-rag — per-library wrapper commands (~/.local/bin)
 """
 
+# 中文说明：本文件是 bib_rag 包的初始化模块，导出文献库配置读取接口与版本号。
+# 包内模块同时兼容相对导入（安装为包）与扁平导入（直接运行 src/ 下脚本）。
 from .kb_config import get_kb_name, get_config, print_config
 
+# 当前软件版本号（与申报版本 V0.9.0 保持一致）。
 __version__ = "0.9.0"
 __all__ = ["get_kb_name", "get_config", "print_config"]

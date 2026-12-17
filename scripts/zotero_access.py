@@ -21,6 +21,8 @@ Env knobs:
                           (default http://localhost:23119/api/users/0)
 """
 
+# 中文说明：本文件封装对 Zotero 的访问，优先使用 Zotero MCP 服务，
+# 不可用时回退到本地 HTTP API，任何失败均返回空结果而不中断调用方。
 from __future__ import annotations
 
 import atexit
@@ -50,9 +52,11 @@ _mcp_disabled = os.environ.get("BIB_RAG_ZOTERO_MCP", "").strip().lower() in ("0"
 
 
 # ---------------------------------------------------------------------------
+# 数据规范化：将 Zotero 条目字段转换为 bib_rag 统一的扁平字符串字典。
 # Normalization (Zotero item -> bib_rag flat dict)
 # ---------------------------------------------------------------------------
 
+# 规范化单条 Zotero 记录，提取标题、作者、年份、DOI 与标识符字段。
 def _normalize_item(data: Dict[str, Any], key: str = "") -> Dict[str, str]:
     """Flatten a Zotero item's `data` dict into bib_rag's string shape."""
     creators = data.get("creators") or []
@@ -83,6 +87,7 @@ def _normalize_item(data: Dict[str, Any], key: str = "") -> Dict[str, str]:
     }
 
 
+# 将“姓,名;姓,名”格式的作者字符串转换为可读的作者列表。
 def display_authors(authors_str: str, max_display: int = 3) -> str:
     """`Doe,Jane;Smith,John` -> `Jane Doe and John Smith` (writers' format)."""
     names = [a.strip() for a in (authors_str or "").split(";") if a.strip()]
@@ -103,9 +108,11 @@ def display_authors(authors_str: str, max_display: int = 3) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Zotero 本地 HTTP API 路径（MCP 不可用时的降级方案）。
 # Zotero local HTTP API (fallback path)
 # ---------------------------------------------------------------------------
 
+# 发送本地 HTTP 请求并解析 JSON；失败时返回 None 由上层降级。
 def _http_json(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
     url = HTTP_BASE + path
     if params:
@@ -120,6 +127,7 @@ def _http_json(path: str, params: Optional[Dict[str, Any]] = None) -> Any:
         return None
 
 
+# 通过本地 HTTP API 检索 Zotero 条目。
 def _http_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
     data = _http_json("/items", {"q": query, "limit": limit, "itemType": "-attachment"})
     if not isinstance(data, list):
@@ -128,6 +136,7 @@ def _http_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
             for it in data]
 
 
+# 通过本地 HTTP API 按条目 key 读取元数据。
 def _http_item(key: str) -> Optional[Dict[str, str]]:
     it = _http_json("/items/" + urllib.parse.quote(key))
     if not isinstance(it, dict):
@@ -136,6 +145,7 @@ def _http_item(key: str) -> Optional[Dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# Zotero MCP 服务路径（首选）：通过标准输入输出进行 JSON-RPC 通信。
 # Zotero MCP server (primary path) — minimal stdio JSON-RPC client
 # ---------------------------------------------------------------------------
 
@@ -143,6 +153,7 @@ class MCPError(Exception):
     pass
 
 
+# 极简 MCP 客户端：启动 zotero-mcp 子进程并发送初始化、工具调用请求。
 class MCPClient:
     """Newline-delimited JSON-RPC client for `zotero-mcp serve --transport stdio`."""
 
@@ -151,6 +162,7 @@ class MCPClient:
         self.proc: Optional[subprocess.Popen] = None
         self._id = 0
 
+    # 启动 zotero-mcp 子进程并完成 MCP 协议初始化。
     def start(self) -> "MCPClient":
         env = dict(os.environ)
         env.setdefault("ZOTERO_LOCAL", "true")
@@ -173,12 +185,14 @@ class MCPClient:
             raise
         return self
 
+    # 向子进程写入一行 JSON-RPC 消息。
     def _send(self, obj: Dict[str, Any]) -> None:
         if self.proc is None or self.proc.poll() is not None:
             raise MCPError("zotero-mcp process not running")
         self.proc.stdin.write(json.dumps(obj) + "\n")
         self.proc.stdin.flush()
 
+    # 在超时时间内从子进程读取一条 JSON 响应。
     def _read(self, timeout: float) -> Dict[str, Any]:
         end = time.time() + timeout
         while time.time() < end:
@@ -192,6 +206,7 @@ class MCPClient:
                         continue
         raise MCPError("timeout waiting for zotero-mcp")
 
+    # 发送 JSON-RPC 请求并按请求编号等待对应响应。
     def _request(self, method: str, params: Dict[str, Any],
                  timeout: Optional[int] = None) -> Dict[str, Any]:
         self._id += 1
@@ -207,6 +222,7 @@ class MCPClient:
             # otherwise a notification / unrelated response — keep reading
         raise MCPError(f"no response for {method}")
 
+    # 调用 MCP 工具；失败时重启一次客户端再重试。
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Any:
         try:
             return self._call_tool_once(name, arguments)
@@ -228,6 +244,7 @@ class MCPClient:
                  if c.get("type") == "text"]
         return "\n".join(texts)
 
+    # 结束 zotero-mcp 子进程并清理资源。
     def close(self) -> None:
         if self.proc is not None:
             try:
@@ -249,6 +266,7 @@ _AUTHORS_RE = re.compile(r"\*\*Authors:\*\*\s*(.*)$", re.M)
 _DATE_RE = re.compile(r"\*\*Date:\*\*\s*(.*)$", re.M)
 
 
+# 解析 zotero_search_items 返回的 Markdown 文本为轻量条目列表。
 def _parse_search_markdown(text: str) -> List[Dict[str, str]]:
     """Parse `zotero_search_items` markdown output into lightweight items."""
     out: List[Dict[str, str]] = []
@@ -274,6 +292,7 @@ def _parse_search_markdown(text: str) -> List[Dict[str, str]]:
     return out
 
 
+# 获取全局 MCP 客户端；不可用时记录状态并返回 None。
 def _get_mcp() -> Optional[MCPClient]:
     global _mcp
     if _mcp_disabled:
@@ -288,6 +307,7 @@ def _get_mcp() -> Optional[MCPClient]:
     return _mcp if _mcp else None
 
 
+# 关闭全局 MCP 客户端。
 def close_mcp() -> None:
     global _mcp
     if isinstance(_mcp, MCPClient):
@@ -298,6 +318,7 @@ def close_mcp() -> None:
 atexit.register(close_mcp)
 
 
+# 通过 MCP 工具执行 Zotero 检索并解析结果。
 def _mcp_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
     cli = _get_mcp()
     if cli is None:
@@ -314,6 +335,7 @@ def _mcp_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
     return _parse_search_markdown(text)
 
 
+# 通过 MCP 工具读取指定条目元数据并规范化。
 def _mcp_item(key: str) -> Optional[Dict[str, str]]:
     cli = _get_mcp()
     if cli is None:
@@ -334,9 +356,11 @@ def _mcp_item(key: str) -> Optional[Dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
+# 对外公开接口：优先 MCP，失败时回退本地 HTTP API，任何异常均返回空结果而不抛出。
 # Public API (never raises — empty results on failure)
 # ---------------------------------------------------------------------------
 
+# 按标题/作者/年份检索 Zotero 条目。
 def zotero_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
     """Search Zotero by title/creator/year. Lightweight items (key/title/...)."""
     try:
@@ -348,6 +372,7 @@ def zotero_search(query: str, limit: int = 3) -> List[Dict[str, str]]:
     return _http_search(query, limit)
 
 
+# 按条目 key 获取完整元数据。
 def zotero_item(key: str) -> Optional[Dict[str, str]]:
     """Full metadata for one Zotero item key, or None."""
     try:
@@ -359,6 +384,7 @@ def zotero_item(key: str) -> Optional[Dict[str, str]]:
     return _http_item(key)
 
 
+# 检查 Zotero 是否可通过任一访问路径连接。
 def available() -> bool:
     """True if Zotero is reachable through either path."""
     try:

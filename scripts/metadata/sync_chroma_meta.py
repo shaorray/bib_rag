@@ -14,6 +14,7 @@ Single-pass scan + batched col.update() (same write pattern as apply_tags.py).
 Usage:
     <name>-rag python3 scripts/metadata/sync_chroma_meta.py [--dry-run] [--batch 2000]
 """
+# 中文说明：本脚本将父块存储中修复后的书目元数据同步到 Chroma 向量库的块元数据中。
 from __future__ import annotations
 
 import argparse
@@ -33,10 +34,12 @@ try:
 except ImportError:  # direct src/ on path
     from kb_config import get_config  # noqa: F811
 
+# 需要从父块存储同步到 Chroma 的文献书目字段。
 FIELDS = ("title", "authors", "year", "journal", "doi", "pmid", "pmcid",
           "id_oa", "meta_provenance")
 
 
+# 读取父块存储元数据，并以 chunk 的 source 字段为键建立索引。
 def load_parent_meta(parent_dir: Path) -> dict:
     """source.md -> fixed meta dict.
 
@@ -59,6 +62,7 @@ def load_parent_meta(parent_dir: Path) -> dict:
     return out
 
 
+# 主流程：分页扫描 Chroma 集合并将父块中的最新书目字段同步到块元数据。
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true", help="only report, don't write")
@@ -70,6 +74,7 @@ def main():
     collection_name = cfg["collection_name"]
     parent_dir = Path(cfg["parent_store_dir"])
 
+    # 加载父块元数据并打开当前文献库集合。
     pmeta = load_parent_meta(parent_dir)
     print(f"loaded parent meta for {len(pmeta)} sources from {parent_dir}")
 
@@ -83,6 +88,7 @@ def main():
     field_counts = {f: 0 for f in FIELDS}
     batch_ids, batch_metas = [], []
 
+    # 批量提交待更新的块元数据，减少写入次数。
     def flush():
         nonlocal updated, batch_ids, batch_metas
         if not batch_ids:
@@ -92,6 +98,7 @@ def main():
         updated += len(batch_ids)
         batch_ids, batch_metas = [], []
 
+    # 按页扫描全部块，仅更新书目字段发生变化的块。
     offset, page = 0, 5000
     while True:
         r = col.get(include=["metadatas"], limit=page, offset=offset)
@@ -123,6 +130,7 @@ def main():
         print(f"...scanned {offset}/{total} ({time.time()-t0:.0f}s)", file=sys.stderr)
     flush()
 
+    # 输出扫描与更新统计结果。
     mode = "DRY-RUN (no writes)" if args.dry_run else "APPLIED"
     print(f"\n=== {mode} ===")
     print(f"chunks scanned:        {offset}")

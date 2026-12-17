@@ -43,7 +43,7 @@ def _restore_env():
 
 
 os.environ["BIB_RAG_ROOT"] = _TMP  # env var wins over the registry
-os.environ.setdefault("HOME", "/home/rui")
+os.environ.setdefault("HOME", "/tmp/bib_rag_test_home")
 
 os.makedirs(os.path.join(_TMP, "parent_store"), exist_ok=True)
 os.makedirs(os.path.join(_TMP, "data"), exist_ok=True)
@@ -267,7 +267,7 @@ def _integration_real_library():
     # BIB_RAG_ROOT (fixture) wins over everything — pop it so the real
     # <BIB_RAG_HOME>/<name> registry path resolves.
     os.environ.pop("BIB_RAG_ROOT", None)
-    os.environ["BIB_RAG_HOME"] = "/Disk_bot/RAG"
+    os.environ["BIB_RAG_HOME"] = "/tmp/bib_rag_test_home"
     os.environ["BIB_RAG_KB_NAME"] = "eph_rag"
     for mod in ("kb_config", "hybrid_search", "agent_tools", "reranker",
                 "reference_graph", "library_config", "chunking"):

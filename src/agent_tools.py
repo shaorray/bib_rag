@@ -13,6 +13,8 @@ Usage:
     parent = tools.retrieve_parent_chunks("parent_id_here")
 """
 
+# 中文说明：本文件实现智能问答可调用的工具集，包括子块混合检索、父块上下文读取、
+# 引用雪球、相关文献推荐、证据覆盖检查与树索引检索。
 import os, sys
 from typing import List, Optional
 
@@ -29,6 +31,7 @@ except ImportError:  # flat (loose-script mode)
 _CFG = get_config()
 CHROMA_DB_PATH = _CFG["chroma_path"]
 
+# 工具输出长度预算：限制每次工具返回的字符数，避免长上下文拖慢本地模型。
 # --- Tool output budgets ---------------------------------------------------
 # The agent subgraph re-prefills the WHOLE message history on every iteration.
 # Parent chunks are large (median ~16k chars, p90 ~85k, max ~1.5M), so an
@@ -36,6 +39,7 @@ CHROMA_DB_PATH = _CFG["chroma_path"]
 # take minutes on a slow local model (e.g. Qwen3.8-27B). Cap each tool result
 # so the per-iteration context stays bounded. Env-overridable:
 #   RETRIEVE_PARENT_MAX_CHARS, SEARCH_RESULT_MAX_CHARS, MANY_PARENT_MAX_CHARS
+# 读取环境变量中的预算配置，非法值回退为默认值。
 def _budget(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
@@ -43,6 +47,7 @@ def _budget(name: str, default: int) -> int:
         return default
 
 
+# 判断当前对话模型是否属于小窗口本地推理路径，用于选择输出预算档位。
 def _is_local_llm() -> bool:
     """True for the *small-window* local path: llama-server GGUF slots only.
 
@@ -82,6 +87,7 @@ SEARCH_MAX_LIMIT = _budget("SEARCH_MAX_LIMIT", 6)
 SEARCH_CALL_MAX_CHARS = _budget("SEARCH_CALL_MAX_CHARS", 2200)           # ~550 tokens
 
 
+# 将文本截断到指定字符数，并附加截断标记。
 def _clip(text: str, max_chars: int) -> str:
     """Truncate text to `max_chars`, marking the cut."""
     text = (text or "").strip()
@@ -90,9 +96,11 @@ def _clip(text: str, max_chars: int) -> str:
     return text[:max_chars] + f"\n…[truncated at {max_chars} chars]"
 
 
+# 工具工厂：封装向量检索、父块管理以及智能问答所需的各种检索工具。
 class ToolFactory:
     """Factory for creating agent tools with hierarchical retrieval."""
     
+    # 初始化工具工厂，必要时自动连接当前文献库的 ChromaDB 集合。
     def __init__(self, collection=None, llm_url: str = None):
         """
         Args:
@@ -117,6 +125,7 @@ class ToolFactory:
         else:
             self.collection = collection
     
+    # 调用共享嵌入模块将查询文本转换为向量。
     def embed_query(self, text: str) -> Optional[List[float]]:
         """Embed query using the shared toolkit embedder."""
         try:
@@ -125,6 +134,7 @@ class ToolFactory:
             from embedding import embed_query as _shared
         return _shared(text)
     
+    # 融合后处理：依次执行重排、引用加权与来源去重上限控制。
     def _post_fusion(self, query: str, fused: List[dict],
                      limit: int) -> List[dict]:
         """Shared post-fusion pipeline: rerank → citation boost → source cap.
@@ -154,6 +164,7 @@ class ToolFactory:
             # fused order ships as-is
             return fused
 
+    # 将检索结果格式化为带来源、章节与父块编号的文本，并遵循单次调用长度预算。
     def _format_results(self, fused: List[dict], broadened: bool = False,
                         broaden_reasons: Optional[List[str]] = None) -> str:
         """Format search results for the agent (shared by both paths)."""
@@ -183,6 +194,7 @@ class ToolFactory:
                 break
         return "\n\n".join(output_lines)
 
+    # 将 ChromaDB 查询结果转换为内部统一的候选条目结构。
     def _vector_entries(self, results) -> List[dict]:
         """ChromaDB query result → entry dicts for RRF fusion."""
         out = []
@@ -197,6 +209,7 @@ class ToolFactory:
             })
         return out
 
+    # 执行向量检索；嵌入失败时返回 None 由上层降级处理。
     def _vector_search(self, query: str, limit: int,
                        where: Optional[dict]):
         """Raw ChromaDB query. Returns None on embedding failure."""
@@ -210,6 +223,7 @@ class ToolFactory:
             include=["documents", "metadatas", "distances"],
         )
 
+    # 子块混合检索入口：稠密向量与 BM25 融合，并在结果偏弱时自动放宽重试。
     def search_child_chunks(self, query: str, limit: int = 5, where: Optional[dict] = None) -> str:
         """
         Search for top-K most relevant child chunks in ChromaDB.
@@ -291,6 +305,7 @@ class ToolFactory:
                             from .broaden import retrieval_metrics, should_broaden, plan_broadening, broaden_signature, or_split_query
                         except ImportError:  # flat (loose-script mode)
                             from broaden import retrieval_metrics, should_broaden, plan_broadening, broaden_signature, or_split_query
+                    # 中文注释：计算首轮检索指标，判断是否需要放宽条件重试。
                     metrics = retrieval_metrics(vector_entries)
                     weak, reasons = should_broaden(metrics)
                     sig = broaden_signature(query, {"drop_where": True,
@@ -299,6 +314,7 @@ class ToolFactory:
                         if not hasattr(self, "_broaden_seen"):
                             self._broaden_seen = set()
                         self._broaden_seen.add(sig)
+                        # 中文注释：根据薄弱信号生成放宽查询条件的重试方案。
                         plan = plan_broadening(query, had_where=bool(where),
                                                attempt=0)
                         if plan:
@@ -308,6 +324,7 @@ class ToolFactory:
                             alt_where = None if plan.get("drop_where") else where
                             alt = self._vector_search(alt_query, wide_limit,
                                                       alt_where)
+                            # 中文注释：第二轮检索命中后融合结果，并保留更优的一轮。
                             if alt and alt["ids"][0]:
                                 alt_entries = self._vector_entries(alt)
                                 if os.environ.get("HYBRID_SEARCH", "1") != "0":
@@ -326,6 +343,7 @@ class ToolFactory:
                                         alt_fused = alt_entries
                                 else:
                                     alt_fused = alt_entries
+                                # 中文注释：比较两轮检索质量，择优返回。
                                 alt_metrics = retrieval_metrics(alt_entries)
                                 alt_weak, _ = should_broaden(alt_metrics)
                                 # keep the better of the two passes.
@@ -368,6 +386,7 @@ class ToolFactory:
         except Exception as e:
             return f"RETRIEVAL_ERROR: {str(e)}"
     
+    # 根据父块编号读取完整上下文，并按预算截断返回。
     def retrieve_parent_chunks(self, parent_id: str) -> str:
         """
         Retrieve full parent chunk by parent_id from JSON store.
@@ -402,6 +421,7 @@ class ToolFactory:
         except Exception as e:
             return f"PARENT_RETRIEVAL_ERROR: {str(e)}"
     
+    # 批量读取多个父块上下文，合并后按整体预算截断。
     def retrieve_many_parents(self, parent_ids: List[str]) -> str:
         """Retrieve multiple parent chunks at once."""
         try:
@@ -429,6 +449,7 @@ class ToolFactory:
         except Exception as e:
             return f"PARENT_RETRIEVAL_ERROR: {str(e)}"
 
+    # 引用雪球检索：按给定文献向前或向后查找库内引用关系。
     def snowball_search(self, source: str, direction: str = "forward") -> str:
         """Citation snowballing over the reference graph.
 
@@ -471,6 +492,7 @@ class ToolFactory:
         except Exception as e:
             return f"SNOWBALL_ERROR: {str(e)}"
 
+    # 相关文献推荐：综合主题、向量相似度与引用图信号找出相关论文。
     def related_papers(self, source: str, k: int = 8) -> str:
         """"I just read X, what should I read next?" — ranked recommendations.
 
@@ -509,6 +531,7 @@ class ToolFactory:
         except Exception as e:
             return f"RELATED_ERROR: {str(e)}"
 
+    # 检查检索证据在引用图社区上的覆盖分布，提示单一学派偏差风险。
     def check_evidence_coverage(self, sources: list) -> str:
         """"Am I hearing every school of thought?" -- community diversity
         check over an evidence set.
@@ -574,6 +597,7 @@ class ToolFactory:
         except Exception as e:
             return f"COVERAGE_ERROR: {str(e)}"
 
+    # 树索引检索：支持按查询推理节点、按节点编号直读或分页浏览大纲。
     def search_tree(self, query: str, source: str = "", top: int = 3,
                     node_id: str = "", part: int = 1) -> str:
         """Reasoning-based retrieval over a document's tree index (tree mode).
@@ -663,11 +687,13 @@ class ToolFactory:
 
 from langchain_core.tools import tool
 
+# 创建供 LangGraph 工具节点使用的 LangChain 工具列表。
 def create_tools(collection=None):
     """Create LangChain-compatible tools for agent use.
     
     Returns list of @tool-decorated functions for ToolNode.
     """
+    # 基于当前文献库集合创建工具工厂实例。
     factory = ToolFactory(collection)
     
     @tool

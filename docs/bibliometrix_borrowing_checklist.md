@@ -1,6 +1,6 @@
 # bibliometrix → bib_rag 借鉴清单（2026-08-31）
 
-来源：massimoaria/bibliometrix 5.5.0（Aria & Cuccurullo，JOI 2017 + 2026 SAAS 论文），已 clone 至 /Disk_bot/github_repos/bibliometrix。
+来源：massimoaria/bibliometrix 5.5.0（Aria & Cuccurullo，JOI 2017 + 2026 SAAS 论文），已 clone 至 local_reference_repo。
 
 ## A. 立即可落地（eph_rag 现有数据即可，天级）
 - [ ] 1. **历史谱系图**（histNetwork/histPlot）— corpus 内部有向引用 + 年份 → 时间轴上的领域家谱；citation_graph.json 边 + year 元数据全有，Eph 综述直接可用
@@ -42,7 +42,7 @@
 
 ## 直接进 agent loop（按价值排序）
 - [ ] 1. 引文字符串匹配 → 本地匹配已完成 ✅ 2026-08-31（match_references.py → reference_graph_matched.json：40,245 边，strong 932 / weak 1,491 / 17,079 目标=14.2%，join 100%，227 篇获 iCite 未覆盖的入边；⚠️ weak 档精度仅 14-34% 不可未验证接线；snowball 接线 + Crossref 兜底 = phase 2）
-- [x] 2. 中心性写 chunk 元数据 + provenance boost 接线 ✅ 2026-08-31（apply_post_fusion stage 2b，×1.08 封顶、正分守卫、BIB_RAG_PROVENANCE 开关；详见 /Disk_bot/tmp/ws_a_report.md）
+- [x] 2. 中心性写 chunk 元数据 + provenance boost 接线 ✅ 2026-08-31（apply_post_fusion stage 2b，×1.08 封顶、正分守卫、BIB_RAG_PROVENANCE 开关；详见 tmp/ws_a_report.md）
 - [x] 3. Louvain 社区标签（434 社区）入元数据 + check_evidence_coverage 第 7 号 agent 工具 ✅ 2026-08-31（>70% 单簇告警；query→簇路由仍待做）
 - [ ] 4. 共词网络（termExtraction: LTWA+stemming+stopwords）→ 语料接地的查询扩展表，升级 broaden.py（现为纯 embedding 邻居） ⭐⭐
 - [ ] 5. Salton/Jaccard 归一化 → related_papers/snowball 邻居排序去高被引偏置，多跳少重复 ⭐⭐

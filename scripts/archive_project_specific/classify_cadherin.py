@@ -8,7 +8,7 @@ as classify_all.py so backfill_cadherin.py can consume it.
 
 Usage:
     /usr/bin/python3.10 -B classify_cadherin.py \
-        --labeled /Disk_bot/Eph/Cadherin_papers/metadata/cadherin_labeled.csv \
+        --labeled metadata/cadherin_labeled.csv \
         --resume outputs/cadherin_tags.csv
 """
 import argparse
@@ -18,13 +18,13 @@ import os
 import sys
 import time
 
-sys.path.insert(0, "/Disk_bot/RAG/bib_rag/src")
+sys.path.insert(0, "src")
 from kb_config import get_config
 
 _CFG = get_config()
 
 LOCAL_URL = "http://localhost:5015/v1"
-LOCAL_MODEL = "/Disk_bot/models/huihui_Qwen3.8-27B-abliterated-GGUF/Huihui-Qwen3.8-27B-abliterated-Q5_K_L.gguf"
+LOCAL_MODEL = "local_model.gguf"
 CLOUD_URL = "http://localhost:11434/v1"
 CLOUD_MODEL = "glm-5.2:cloud"
 OUT_DIR = _CFG["outputs_dir"]
@@ -120,7 +120,7 @@ def main():
 
     # Load clean titles from labeled.csv, keyed by PMID — but ONLY for papers
     # whose md file actually exists (i.e. indexed into ChromaDB).
-    md_dir = "/Disk_bot/Eph/Cadherin_papers/md"
+    md_dir = "papers_md_dir"
     md_files = set()
     if os.path.isdir(md_dir):
         md_files = {f for f in os.listdir(md_dir) if f.endswith(".md")}

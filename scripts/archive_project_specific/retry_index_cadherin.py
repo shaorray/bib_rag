@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Retry indexing for Cadherin md files not yet in ChromaDB (after embed retry fix)."""
 import os, sys, time
-sys.path.insert(0, '/Disk_bot/RAG/bib_rag/src')
+sys.path.insert(0, 'src')
 import chromadb
 from index_single_paper import index_paper
 from kb_config import get_config
 
-MD_DIR = "/Disk_bot/Eph/Cadherin_papers/md"
+MD_DIR = "papers_md_dir"
 _CFG = get_config()
 CHROMA = _CFG["chroma_path"]
 COLLECTION = _CFG["collection_name"]

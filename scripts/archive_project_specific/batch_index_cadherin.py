@@ -4,10 +4,10 @@ Batch-index all Cadherin markdown papers into bib_rag ChromaDB via
 src/index_single_paper.index_paper(). Skips files already in the checkpoint.
 """
 import os, sys, time
-sys.path.insert(0, '/Disk_bot/RAG/bib_rag/src')
+sys.path.insert(0, 'src')
 from index_single_paper import index_paper
 
-MD_DIR = "/Disk_bot/Eph/Cadherin_papers/md"
+MD_DIR = "papers_md_dir"
 
 def main():
     mds = sorted(f for f in os.listdir(MD_DIR) if f.endswith('.md'))

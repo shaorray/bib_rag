@@ -10,6 +10,8 @@ Usage:
     python3 -B agentic_query.py "What is Eph? What is ephrin?" --verbose
 """
 
+# 中文说明：本文件是智能问答（Agentic Q&A）命令行入口，基于 LangGraph 状态图
+# 编排检索与回答，支持单次问答和交互式多轮对话。
 import os
 import sys
 import argparse
@@ -21,6 +23,7 @@ sys.path.insert(0, _src_dir)
 # ─── Multi-KB config ─────────────────────────────────────────────────────
 # Supports --kb flag and BIB_RAG_KB_NAME env var for switching knowledge bases.
 # Must run BEFORE importing agent_tools (which calls get_config() at import time).
+# 多文献库配置：解析 --kb 参数与环境变量，必须在导入 agent_tools 前完成。
 from kb_config import parse_kb_arg
 _argv = parse_kb_arg()
 
@@ -34,6 +37,7 @@ from src.agentic_graph import create_agent_graph
 from src.agent_tools import create_tools
 
 
+# 创建对话模型客户端：优先读取显式环境变量，其次读取文献库配置，并结合本地 GPU 占用自动选择本地或云端路由。
 def create_llm():
     """Create LLM client for agentic RAG.
 
@@ -98,6 +102,7 @@ def create_llm():
     )
 
 
+# 从图状态中提取最近一条助手文本，用于在澄清中断后向用户展示问题。
 def _last_assistant_text(state) -> str:
     """Pull the most recent assistant text out of a graph state, if any.
 
@@ -112,6 +117,7 @@ def _last_assistant_text(state) -> str:
     return ""
 
 
+# 调用智能问答状态图并处理澄清中断：最多进行指定次数的追问后继续执行。
 def invoke_with_interrupt_handling(
     graph,
     initial_input: dict,
@@ -158,6 +164,7 @@ def invoke_with_interrupt_handling(
 
             # Pull the pending state — LangGraph exposes it on the interrupt
             # payload in recent versions. Fall back to get_state() otherwise.
+            # 中文注释：优先从中断负载获取挂起状态，取不到时回退到图的当前状态。
             pending_state = None
             try:
                 payload = getattr(interrupt_err, "args", [None])[0]
@@ -186,6 +193,7 @@ def invoke_with_interrupt_handling(
                     f"Clarification requested: {clarification_msg}"
                 )
 
+            # 中文注释：通过回调向用户获取澄清补充，并将其追加到会话消息后继续执行。
             follow_up = follow_up_provider(clarification_msg)
             if follow_up is None:
                 raise RuntimeError(
@@ -201,9 +209,11 @@ def invoke_with_interrupt_handling(
             }
 
 
+# 按模型端点缓存已编译的问答图，避免重复编译。
 _GRAPH_CACHE: Dict[Tuple[str, str], Any] = {}
 
 
+# 获取或创建缓存的问答图；每次查询使用独立线程 ID，避免会话状态串扰。
 def _get_cached_graph(llm, tools):
     """Return a cached compiled graph for this (base_url, model) backend.
 
@@ -227,6 +237,7 @@ def _get_cached_graph(llm, tools):
     return graph
 
 
+# 执行单次智能问答：构建模型与工具、调用状态图并返回最终回答。
 def run_query(query: str, verbose: bool = False):
     """Run a single query through the agentic graph."""
     llm = create_llm()
@@ -240,6 +251,7 @@ def run_query(query: str, verbose: bool = False):
     # Cached graph ⇒ persistent InMemorySaver ⇒ fresh thread_id per call is
     # MANDATORY (see _get_cached_graph docstring: fixed id + cached graph =
     # stale-answer bug in the agent_answers accumulate channel).
+    # 每次查询生成唯一线程 ID，保证多轮上下文彼此隔离。
     config = {"configurable": {"thread_id": f"cli-{uuid.uuid4()}"}}
 
     try:
@@ -268,6 +280,7 @@ def run_query(query: str, verbose: bool = False):
     return answer
 
 
+# 交互式多轮问答循环，支持在信息不足时由用户补充澄清信息。
 def interactive_mode():
     """Run interactive chat loop."""
     print("🤖 bib_rag Agentic RAG — Interactive Mode")
@@ -325,6 +338,7 @@ def interactive_mode():
         print(f"\n🤖 {answer}")
 
 
+# 命令行入口：根据 --interactive 或查询参数分发，否则打印帮助。
 def main():
     parser = argparse.ArgumentParser(description="Agentic RAG Query for bib_rag")
     parser.add_argument("query", nargs="?", help="Query string")

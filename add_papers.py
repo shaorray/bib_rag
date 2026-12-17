@@ -43,6 +43,8 @@ Options:
                     <library>/outputs/paper_lib_tags.csv)
 """
 
+# 中文说明：本文件是 bib_rag 的批量文献入库入口，串联 PDF 转 Markdown、
+# 重复检测、元数据补全、向量索引、可选树索引以及入库后的元数据审计与分类。
 import os
 import re
 import sys
@@ -53,6 +55,7 @@ import subprocess
 from pathlib import Path
 from datetime import datetime
 
+# ---- 配置加载：支持通过 --kb 参数或环境变量切换文献库 ----
 # ---- Configuration (Multi-KB aware) ----
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from kb_config import get_config, parse_kb_arg
@@ -113,11 +116,13 @@ NCBI_CONTACT = "bib-rag@example.com"
 _META_FIELDS = ("title", "authors", "year", "journal", "doi")
 
 
+# 将文献文件名转换为 parent_store 使用的安全文件名（去除非字母数字字符并截断）。
 def _sanitized_source(name: str) -> str:
     """Same source→parent_store filename mapping used everywhere."""
     return re.sub(r"[^\w\-]", "_", name)[:100]
 
 
+# 以子进程方式调用工具包脚本，打印末尾输出，失败时降级而不中断主流程。
 def _run_tool(script: Path, args: list, label: str, timeout: int = 1800) -> tuple:
     """Run a toolkit script as a subprocess; print its tail. Never raises.
 
@@ -144,6 +149,7 @@ def _run_tool(script: Path, args: list, label: str, timeout: int = 1800) -> tupl
     return True, out
 
 
+# 检查已索引文献在父块存储中的元数据字段是否齐全。
 def audit_sources(md_files: list) -> list:
     """Report missing metadata for the given sources → [(name, [fields])].
 
@@ -168,6 +174,7 @@ def audit_sources(md_files: list) -> list:
     return rows
 
 
+# 从 Chroma SQLite 中导出文献标题与年份，供分类脚本作为输入。
 def _write_titles_csv(out_path: Path) -> int:
     """Export source→(title, year) from chroma.sqlite3 for classification.
 
@@ -199,6 +206,7 @@ def _write_titles_csv(out_path: Path) -> int:
     return len(rows)
 
 
+# 对比分类结果 CSV，找出尚未成功分类的文献来源。
 def _unclassified_sources(titles_csv: Path, tags_csv: Path) -> list:
     """Sources present in the library but not yet successfully classified."""
     import csv
@@ -218,6 +226,7 @@ def _unclassified_sources(titles_csv: Path, tags_csv: Path) -> list:
     return out
 
 
+# 通过 NCBI idconv/esearch 为文献补全缺失的 PMID/PMCID，并同步父块与向量库。
 def backfill_ids_step(md_files: list, timeout: int = 10) -> int:
     """Fill missing pmid/pmcid for the given sources via NCBI idconv (by DOI).
 
@@ -233,6 +242,7 @@ def backfill_ids_step(md_files: list, timeout: int = 10) -> int:
     """
     import requests
     store = Path(_CFG["parent_store_dir"])
+    # 逐篇读取父块存储元数据，只对缺失标识符且已有 DOI 的文献发起查询。
     changed = []          # [(source, updates)]
     for md in md_files:
         p = store / f"{_sanitized_source(md.name)}.json"
@@ -316,6 +326,7 @@ def backfill_ids_step(md_files: list, timeout: int = 10) -> int:
     return len(changed)
 
 
+# 入库后处理：元数据审计、标识符回填、Crossref 修复、向量元数据同步与分类打标。
 def postprocess_step(md_files: list, classify: bool = True,
                      tags_csv: Path | None = None) -> None:
     """Step 3b — audit → id backfill → Crossref repair → sync → classify."""
@@ -325,6 +336,7 @@ def postprocess_step(md_files: list, classify: bool = True,
     print("Step 3b: Metadata audit → backfill → classification")
     print(f"{'─'*70}")
 
+    # (a) 对新入库文献执行本地元数据审计
     # (a) audit the new sources (local, instant)
     rows = audit_sources(md_files)
     incomplete = [(n, m) for n, m in rows if m]
@@ -362,6 +374,7 @@ def postprocess_step(md_files: list, classify: bool = True,
         print("   (new papers' biblio fields complete — Crossref repair skipped;"
               " run scripts/metadata/repair_meta.py for library-wide cleanup)")
 
+    # (d) 文献类型与主题分类：只对未分类文献调用模型，并增量写入标签
     # (d) article_type + topic classification (resumable CSV: only
     #     unclassified sources cost LLM calls), then apply tags to chroma.
     #     The input is exported from chroma.sqlite3 and tags are applied
@@ -393,6 +406,7 @@ def postprocess_step(md_files: list, classify: bool = True,
                   "apply tags → chroma (incremental)")
 
 
+# 对 PDF 提取出的 Markdown 做元数据补全，并在索引前写入 front-matter。
 def enrich_step(md_files: list, online: bool = True) -> dict:
     """Fill missing metadata (DOI/PMID/...) in each md via Crossref/PubMed.
 
@@ -433,8 +447,10 @@ def enrich_step(md_files: list, online: bool = True) -> dict:
             print(f"   ⚠️ enrich failed for {md.name} (continuing): {e}")
     return out
 
+# ---- PDF 转 Markdown：在独立子进程中提取，避免单个 PDF 崩溃拖垮批量任务 ----
 # ---- PDF Extraction ----
 
+# 隔离执行 pymupdf4llm 提取，返回成功标志与诊断信息。
 def _extract_one_pdf_subprocess(pdf_path: Path, md_path: Path) -> tuple[bool, str]:
     """Run pymupdf4llm extraction in an isolated subprocess.
 
@@ -474,6 +490,7 @@ def _extract_one_pdf_subprocess(pdf_path: Path, md_path: Path) -> tuple[bool, st
     return False, f"subprocess exit {r.returncode}{sig} {err}"
 
 
+# 将单个 PDF 提取为 Markdown，失败或输出过小时跳过该文件。
 def extract_pdf_to_md(pdf_path: Path, output_dir: Path) -> Path | None:
     """Extract a single PDF to markdown using pymupdf4llm (isolated subprocess).
 
@@ -505,6 +522,7 @@ def extract_pdf_to_md(pdf_path: Path, output_dir: Path) -> Path | None:
     return md_path
 
 
+# 将命令行输入解析为待处理的 PDF 文件列表。
 def find_pdfs(input_paths: list[str]) -> list[Path]:
     """Resolve input paths to a list of PDF files."""
     pdfs = []
@@ -519,6 +537,7 @@ def find_pdfs(input_paths: list[str]) -> list[Path]:
     return pdfs
 
 
+# 查找 PDF 对应的已有 Markdown（精确匹配或按文件名前缀模糊匹配）。
 def find_existing_md(pdf_path: Path, papers_dir: Path) -> Path | None:
     """Check if markdown already exists in papers_dir."""
     # Try exact stem match
@@ -534,8 +553,10 @@ def find_existing_md(pdf_path: Path, papers_dir: Path) -> Path | None:
     return None
 
 
+# ---- 索引构建：逐篇调用单篇索引流程 ----
 # ---- Build ----
 
+# 批量索引 Markdown 文献，传入补全后的元数据，返回是否至少成功一篇。
 def run_build(md_files: list, batch_size: int, meta_map: dict = None) -> bool:
     """Index each markdown file via src/index_single_paper.index_paper().
 
@@ -560,8 +581,10 @@ def run_build(md_files: list, batch_size: int, meta_map: dict = None) -> bool:
     return ok > 0
 
 
+# ---- 辅助步骤：树索引、去重校验与结果验证 ----
 # ---- Verification ----
 
+# 为指定 PDF 构建无向量的层级树索引；单篇失败不影响主流程。
 def tree_step(pdfs: list[Path], mode: str = "flash") -> dict:
     """Build hierarchical tree indexes for the given PDFs (vectorless).
 
@@ -593,6 +616,7 @@ def tree_step(pdfs: list[Path], mode: str = "flash") -> dict:
     return results
 
 
+# 入库前重复检测：按文件名、DOI、PMID/PMCID 与标题信号过滤已存在文献。
 def dedup_step(md_files: list, args) -> list:
     """Stage 1b: drop markdown files whose paper is already in the library.
 
@@ -658,6 +682,7 @@ def dedup_step(md_files: list, args) -> list:
     return survivors
 
 
+# 入库后执行一次检索验证，确认新文献可被检索到。
 def verify_query(query: str) -> bool:
     """Run a test query to verify new papers are searchable."""
     print(f"\n🔍 Verification query: \"{query}\"")
@@ -676,8 +701,10 @@ def verify_query(query: str) -> bool:
         return False
 
 
+# ---- 命令行主流程 ----
 # ---- Main ----
 
+# 解析参数并按阶段执行：定位 PDF、提取 Markdown、去重、补全、索引、树索引、后处理与验证。
 def main():
     parser = argparse.ArgumentParser(
         description="Add new PDFs to bib_rag index",
@@ -738,6 +765,7 @@ def main():
     print(f"   Time:       {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"{'='*70}\n")
 
+    # 步骤 1：收集输入路径中的 PDF 文件
     # ---- Step 1: Find PDFs ----
     pdfs = find_pdfs(args.inputs)
     if not pdfs:
@@ -751,6 +779,7 @@ def main():
         print("\n--dry-run: stopping here.")
         return
 
+    # 步骤 2：将 PDF 转换为 Markdown，或复用已有 Markdown
     # ---- Step 2: Extract / locate markdown ----
     print(f"\n{'─'*70}")
     print("Step 1: PDF → Markdown")
@@ -785,12 +814,14 @@ def main():
 
     print(f"\n📊 Summary: {total_new} new, {total_skip} already indexed")
 
+    # 步骤 1b：在元数据补全与索引之前进行重复检测
     # ---- Step 1b: Duplicate check (before enrichment/indexing) ----
     md_to_index = dedup_step(md_files_added + md_files_skipped, args)
     if not md_to_index:
         print("\n✅ All candidate papers are already in the library — nothing to do.")
         return
 
+    # 步骤 2a：在索引前补全文献的 DOI、标题、作者等元数据
     # ---- Step 2a: Metadata enrichment (before indexing) ----
     # md_to_index = dedup survivors (renamed duplicates removed in step 1b)
     meta_map: dict = {}
@@ -803,6 +834,7 @@ def main():
     else:
         print("\n⏭️  Metadata enrichment skipped (--no-enrich)")
 
+    # 步骤 3：将 Markdown 切分并写入向量库与父块存储
     # ---- Step 3: Index (via index_single_paper) ----
     print(f"\n{'─'*70}")
     print("Step 2: Indexing markdown files")
@@ -813,6 +845,7 @@ def main():
         print("\n⚠️  Indexing had issues. Papers may not be fully indexed.")
         sys.exit(1)
 
+    # 步骤 2b：可选地为 PDF 构建树索引（无向量长文档检索）
     # ---- Step 2b: Tree index (optional, vectorless long-doc retrieval) ----
     if args.tree:
         print(f"\n{'─'*70}")
@@ -820,11 +853,13 @@ def main():
         print(f"{'─'*70}")
         tree_step(pdfs, mode=args.tree_mode)
 
+    # 步骤 3b：入库后的元数据审计、修复与分类打标
     # ---- Step 3b: Metadata audit/backfill + classification ----
     if POSTPROCESS:
         postprocess_step(md_to_index, classify=CLASSIFY,
                          tags_csv=Path(args.tags_csv))
 
+    # 步骤 4：可选地执行检索验证
     # ---- Step 4: Verify ----
     if args.verify:
         print(f"\n{'─'*70}")

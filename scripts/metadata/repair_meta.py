@@ -26,6 +26,8 @@ Usage:
 
 After running: sync_chroma_meta.py pushes changes into chroma chunks.
 """
+# 中文说明：本脚本依据 Crossref 校验结果修复父块存储中的缺失或损坏元数据，
+# 仅补充或纠正有问题字段，不覆盖已正确的元数据。
 from __future__ import annotations
 
 import argparse
@@ -45,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # metadata/ (meta_audi
 from kb_config import parse_kb_arg, get_config  # noqa: E402
 from identifiers import extract_doi, normalize_doi, has_fullwidth  # noqa: E402
 
+# 识别形如文件名/DOI 的无效标题，以及补充材料类型的 DOI 模式。
 FILENAME_TITLE_RE = re.compile(r"^(RE\d+ - |\d{6,} - |10\.\d{4,5}/)"
                                r"|^\*{0,2}\s*(https?://|doi\.org)")
 YEAR_TOLERANCE = 1          # |stored - verified| > 1 → replace
@@ -58,6 +61,7 @@ _SUPP_DOI = re.compile(r"(/-?/DC\d+|/supp|\.s\d+$|/assets?/|/figure/|/table/)", 
 _JUNK_JOURNAL_WORDS = {"as of", "the", "article", "research", "journal", "in"}
 
 
+# 判断期刊字段是否为 PDF 文本碎片而非正式期刊名。
 def _junk_journal(j: str) -> bool:
     """Journal field holds PDF-text debris rather than a venue name."""
     j = (j or "").strip()
@@ -72,6 +76,7 @@ def _junk_journal(j: str) -> bool:
     return len(j) < 4
 
 
+# 判断年份字段是否为合理年份。
 def _year_ok(y: str) -> bool:
     import datetime
     if not re.match(r"^(19|20)\d{2}$", y or ""):
@@ -79,6 +84,7 @@ def _year_ok(y: str) -> bool:
     return 1900 <= int(y) <= datetime.date.today().year + 1
 
 
+# 计算两个标题的词集合重叠度，用于防止题名检索误匹配。
 def _token_overlap(a: str, b: str) -> float:
     ta = {w for w in re.findall(r"[a-z]+", (a or "").lower()) if len(w) > 3}
     tb = {w for w in re.findall(r"[a-z]+", (b or "").lower()) if len(w) > 3}
@@ -87,6 +93,7 @@ def _token_overlap(a: str, b: str) -> float:
     return len(ta & tb) / min(len(ta), len(tb))
 
 
+# 从“作者_年份_标题”式文件名中提取年份。
 def _filename_year(stem: str) -> str:
     """Librarian-supplied year from a 'Author_Year_Title' filename; '' when absent.
 
@@ -97,6 +104,7 @@ def _filename_year(stem: str) -> str:
     return m.group(1) if m else ""
 
 
+# 对题名检索命中结果进行年份仲裁，降低错配风险。
 def _hit_year_ok(clean_stored_doi: bool, fy: str, year: str,
                  hit_year: str) -> bool:
     """Year arbitration for a title-search hit (geo lesson: wrong-paper
@@ -129,6 +137,7 @@ def _hit_year_ok(clean_stored_doi: bool, fy: str, year: str,
     return False
 
 
+# 将修复字段写回父块 JSON（先写临时文件再原子替换）。
 def _rewrite_parent(path: Path, chunks: list, updates: dict) -> None:
     for ch in chunks:
         m = ch.get("meta")
@@ -140,6 +149,7 @@ def _rewrite_parent(path: Path, chunks: list, updates: dict) -> None:
     os.replace(tmp, str(path))
 
 
+# 判断文献元数据是否存在本工具可修复的缺失或损坏字段。
 def needs_repair(meta: dict) -> bool:
     """True when any field this tool can fix is missing or damaged."""
     title = (meta.get("title") or "").strip()
@@ -160,6 +170,7 @@ def needs_repair(meta: dict) -> bool:
             or bool(doi and _SUPP_DOI.search(doi)))
 
 
+# 主流程：筛选需要修复的父块文件，依次通过 DOI 校验与题名检索找到权威记录并写回。
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true")
@@ -176,6 +187,7 @@ def main(argv=None) -> int:
     print(f"library : {cfg['kb_name']} ({cfg['data_root']})")
     print(f"mode    : {'DRY-RUN' if args.dry_run else 'APPLY'}")
 
+    # 先本地扫描父块存储，收集需要修复的候选文献。
     targets = []
     for p in sorted(store.glob("*.json")):
         try:
@@ -191,6 +203,7 @@ def main(argv=None) -> int:
     if args.limit:
         targets = targets[:args.limit]
 
+    # 记录已修复与无法修复的文献，并设置耗时统计。
     repaired, unfixed = [], []
     t0 = time.time()
     for i, (p, chunks, meta) in enumerate(targets, 1):
@@ -210,6 +223,7 @@ def main(argv=None) -> int:
             doi = extract_doi(head)
         clean_doi = doi  # post-extraction form (differs from doi_raw if mangled)
 
+        # 优先使用 DOI 校验；无结果时再按题名检索并做年份与词重叠过滤。
         rec = cx.verify_doi(normalize_doi(doi) or doi) if doi else None
         via = "doi"
         # title-search only when the title itself looks like a real title —
@@ -252,6 +266,7 @@ def main(argv=None) -> int:
                     rec, via = h, "title-search"
                     break
 
+        # 若 Crossref 无记录，但本地提取出了更干净的 DOI，则仅写回该 DOI。
         if not rec:
             # no Crossref record — but if the stored DOI was mangled, the
             # local extraction is still a strict improvement; write it back
@@ -289,6 +304,7 @@ def main(argv=None) -> int:
             # (observed 2026-12-08: 121 phantom repairs per run).
             updates["doi"] = rd
 
+        # 只有确实产生字段更新时才统计为修复。
         if not updates:
             unfixed.append((p.stem, "crossref agrees — nothing to change"))
             continue
@@ -311,6 +327,7 @@ def main(argv=None) -> int:
                 print(f"      {k} -> {str(v)[:70]}")
         return 0
 
+    # 将修复结果与未修复原因写入审计台账。
     ledger = Path(cfg["data_dir"]) / "repair_meta_ledger.json"
     ledger.parent.mkdir(exist_ok=True)
     json.dump({"repaired": repaired,

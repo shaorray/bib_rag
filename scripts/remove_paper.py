@@ -21,6 +21,7 @@ Safety:
   - Refuses wildcard patterns; use --match with a literal substring.
   - Works on the ACTIVE library (respects BIB_RAG_KB_NAME / wrappers).
 """
+# 中文说明：本脚本用于从当前文献库彻底删除指定文献，包括向量块、父块存储与相关日志记录。
 import argparse
 import json
 import os
@@ -33,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from kb_config import get_config  # noqa: E402
 
 
+# 根据精确文件名或子串匹配查找待删除文献的所有块。
 def find_sources(col, pattern, exact):
     """Return (ids, source) grouped by source for matching chunks."""
     if exact:
@@ -57,6 +59,7 @@ def find_sources(col, pattern, exact):
     return ids, sources
 
 
+# 主流程：默认试运行展示将删除的文献与块数量，--apply 时执行完整删除。
 def main():
     ap = argparse.ArgumentParser(description="Delete a paper from the active RAG library")
     ap.add_argument("source", help="md filename (e.g. 10087273.md) or --match pattern")
@@ -82,14 +85,17 @@ def main():
     for s in sorted(sources):
         print(f"  - {s}")
 
+    # 试运行模式仅打印匹配结果，不执行删除。
     if not args.apply:
         print("\ndry-run: pass --apply to delete these chunks + parent_store + logs")
         return
 
+    # 依次删除向量库块、父块存储记录以及检查点与元数据日志中的条目。
     # 1. chroma chunks
     col.delete(ids=ids)
     print(f"[ok] deleted {len(ids)} chroma chunks")
 
+    # 删除对应的父块存储 JSON 文件。
     # 2. parent_store JSON
     from parent_store_manager import ParentStoreManager
     pm = ParentStoreManager(store_dir=cfg["parent_store_dir"])
@@ -107,6 +113,7 @@ def main():
         if not removed:
             print(f"[--] no parent_store file for {src} (already gone)")
 
+    # 清理检查点与元数据日志中该文献的记录。
     # 3. checkpoint + metadata log entries
     for log_path in (cfg["checkpoint_file"], cfg["metadata_log"]):
         p = Path(log_path)

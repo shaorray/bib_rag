@@ -15,10 +15,10 @@ general-purpose scripts kept in `scripts/`:
 | `retry_index_cadherin.py` | re-index papers missing from chroma | `add_papers.py` (incremental) |
 
 Note: working copies of the cadherin batch tools live in
-`/Disk_bot/RAG/eph_rag/scripts/` (library-owned, pinned to eph_rag) — those
+`eph_rag/scripts/` (library-owned, pinned to eph_rag) — those
 remain the canonical ones for that corpus.
 
-These archived copies reference `/Disk_bot/Eph/Cadherin_papers/` and other
+These archived copies reference `cadherin_papers/` and other
 corpus-specific paths; they are kept for provenance only.
 
 | `fill_meta_key_in_parent_store.py` | fill Zotero article_key into parent_store (DOI-bridged) | merged into `scripts/metadata/bind_zotero.py` (writes meta.doi + meta.key in one pass) |

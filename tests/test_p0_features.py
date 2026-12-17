@@ -20,7 +20,7 @@ from unittest import mock
 # -- test isolation: throwaway library so kb_config never hits the real store --
 _TMP = tempfile.mkdtemp(prefix="p0test_lib_")
 os.environ["BIB_RAG_ROOT"] = _TMP
-os.environ.setdefault("HOME", "/home/rui")
+os.environ.setdefault("HOME", "/tmp/bib_rag_test_home")
 os.makedirs(os.path.join(_TMP, "parent_store"), exist_ok=True)
 os.makedirs(os.path.join(_TMP, "data"), exist_ok=True)
 

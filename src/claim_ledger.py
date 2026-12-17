@@ -6,7 +6,7 @@ Adapted (best-effort) from:
   * TheVirtualBiotech src/utils/claims.py (github.com/harrisongzhang/
     TheVirtualBiotech) — the claim-evidence object, tri-state status
     (verified/external/unresolved), and the reject-at-filing rule.
-  * /Disk_bot/Eph/review_proj/tools/validate_evidence.py — the discovery_tree
+  * internal_tools/validate_evidence.py — the discovery_tree
     adaptation already in use for the exploration tree.
 
 What it adds to bib_rag (which already has, zero-LLM):

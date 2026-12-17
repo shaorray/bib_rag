@@ -12,8 +12,8 @@ so backfill_cadherin.py / apply_tags.py can consume it.
 
 Usage:
     /usr/bin/python3.10 -B scripts/classify_cadherin_code.py \
-        --md-dir /Disk_bot/Eph/review_proj/cadherin_code/papers/md \
-        --md-dir /Disk_bot/Eph/review_proj/cadherin_code/papers \
+        --md-dir papers_md_dir \
+        --md-dir papers_dir \
         --resume outputs/cadherin_code_tags.csv
 """
 import argparse
@@ -24,11 +24,11 @@ import sys
 import time
 
 LOCAL_URL = "http://localhost:5015/v1"
-LOCAL_MODEL = "/Disk_bot/models/huihui_Qwen3.8-27B-abliterated-GGUF/Huihui-Qwen3.8-27B-abliterated-Q5_K_L.gguf"
+LOCAL_MODEL = "local_model.gguf"
 CLOUD_URL = "http://localhost:11434/v1"
 CLOUD_MODEL = "glm-5.2:cloud"
 
-sys.path.insert(0, "/Disk_bot/RAG/bib_rag/src")
+sys.path.insert(0, "src")
 from kb_config import get_config
 
 _CFG = get_config()

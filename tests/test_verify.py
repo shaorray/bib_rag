@@ -17,7 +17,7 @@ from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="verifytest_")
 os.environ["BIB_RAG_ROOT"] = _TMP
-os.environ.setdefault("HOME", "/home/rui")
+os.environ.setdefault("HOME", "/tmp/bib_rag_test_home")
 os.makedirs(os.path.join(_TMP, "parent_store"), exist_ok=True)
 os.makedirs(os.path.join(_TMP, "data"), exist_ok=True)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

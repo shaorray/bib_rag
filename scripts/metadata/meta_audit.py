@@ -33,6 +33,8 @@ Usage:
   python3 scripts/meta_audit.py --no-pubmed --no-openalex   # selective source disable
 """
 
+# 中文说明：本文件对文献库父块存储中的元数据进行逐篇审计，对照 BibTeX、
+# Zotero、Crossref、PubMed 与 OpenAlex 等来源校验并生成修复建议。
 from __future__ import annotations
 
 import argparse
@@ -62,6 +64,7 @@ from library_config import get_setting as _lib_setting
 _CFG = get_config()
 
 # ---------------------------------------------------------------------------
+# 默认路径与阈值配置（可通过命令行参数覆盖）
 # Defaults (overridable via CLI)
 # ---------------------------------------------------------------------------
 
@@ -109,6 +112,7 @@ import zotero_access  # noqa: E402  (scripts/ sibling; MCP-first Zotero access)
 
 
 # ---------------------------------------------------------------------------
+# 文件名身份与作者质量检查：用父块文件名作为文献身份参照。
 # Filename identity + authors quality (blind-spot fix 2026-08-29)
 #
 # The audit previously verified meta INTERNAL consistency only (DOI↔Crossref),
@@ -123,6 +127,7 @@ import zotero_access  # noqa: E402  (scripts/ sibling; MCP-first Zotero access)
 _AUTHOR_PART_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 
 
+# 判断作者字段质量：缺失、仅缩写或部分残缺。
 def authors_quality(authors) -> str:
     """Classify a meta.authors string: ok | missing | initials_only | partial.
 
@@ -143,6 +148,7 @@ def authors_quality(authors) -> str:
     return "partial"
 
 
+# 从父块文件名解析第一作者、年份与标题片段。
 def _filename_identity(fname: str) -> Optional[Tuple[str, str, str, str]]:
     """Parse a parent_store filename → (surname_norm, year, title_segment).
 
@@ -446,9 +452,11 @@ def _local_defect_check(fp: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 外部元数据客户端：网络异常时优雅降级，不影响本地审计。
 # API clients (urllib-based; graceful degradation)
 # ---------------------------------------------------------------------------
 
+# Crossref 客户端：支持 DOI 校验、批量预取与题名检索。
 class CrossrefClient:
     """Crossref API client. DOI verification + bibliographic search."""
 
@@ -634,6 +642,7 @@ class CrossrefClient:
         return out
 
 
+# PubMed 客户端：通过 E-utilities 校验 PMID/PMCID 并补全元数据。
 class PubmedClient:
     """PubMed E-utilities client. PMID/PMCID backfill + corroboration."""
 
@@ -731,6 +740,7 @@ class PubmedClient:
         }
 
 
+# OpenAlex 客户端：作为 DOI 与题名的辅助交叉核对来源。
 class OpenAlexClient:
     """OpenAlex API client. Secondary DOI verification + title search."""
 
@@ -828,6 +838,7 @@ class OpenAlexClient:
         return out
 
 
+# Zotero 客户端：调用本地 Zotero API 读取作者库中的权威条目。
 class ZoteroClient:
     """Zotero corroboration source.
 
@@ -914,9 +925,11 @@ class ZoteroClient:
 
 
 # ---------------------------------------------------------------------------
+# 审计器：协调各元数据来源完成单篇文献校验与修复建议生成。
 # Auditor — orchestrates per-paper validation + fix-fetch
 # ---------------------------------------------------------------------------
 
+# 审计器类：对每个父块 JSON 执行字段检查、身份校验与多源比对。
 class Auditor:
     def __init__(
         self,
@@ -1615,9 +1628,11 @@ class Auditor:
 
 
 # ---------------------------------------------------------------------------
+# 报告器：将逐篇审计结果输出为 CSV、JSON 日志、汇总与 Markdown 报告。
 # Reporter — write CSV / JSON / MD outputs
 # ---------------------------------------------------------------------------
 
+# 报告器类：统一管理审计结果文件的路径与写入格式。
 class Reporter:
     def __init__(self, out_dir: Path, data_dir: Path, date_tag: str):
         self.out_dir = out_dir
@@ -1628,6 +1643,7 @@ class Reporter:
         self.log_path = data_dir / f"meta_audit_log_{date_tag}.json"
         self.md_path = data_dir / f"meta_audit_report_{date_tag}.md"
 
+    # 写出逐篇审计明细 CSV，包含声明字段、修复建议与置信度。
     def write_csv(self, rows: List[Dict[str, Any]]):
         fields = [
             "json_file", "status", "doi_check", "title_check", "year_check",
@@ -1670,6 +1686,7 @@ class Reporter:
                     "sources_agreeing": r.get("sources_agreeing", 0),
                 })
 
+    # 汇总审计统计（通过数、失败数、置信度分布与数据源调用情况）。
     def write_summary(self, results: List[Dict[str, Any]], elapsed: float,
                       source_usage: Dict[str, Any]):
         n_total = len(results)
@@ -1734,6 +1751,7 @@ class Reporter:
         with open(self.summary_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
 
+    # 写出完整证据日志 JSON，保留每篇文献的检查细节。
     def write_log(self, results: List[Dict[str, Any]]):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -1743,6 +1761,7 @@ class Reporter:
         with open(self.log_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
 
+    # 生成人类可读的 Markdown 审计报告。
     def write_md(self, results: List[Dict[str, Any]], elapsed: float):
         n_total = len(results)
         n_pass = sum(1 for r in results if r["status"] == "pass")
@@ -1794,9 +1813,11 @@ class Reporter:
 
 
 # ---------------------------------------------------------------------------
+# 修复写回：按置信度阈值将修复建议写回父块存储，并保留备份。
 # Apply — write fixes back to parent_store (with backup)
 # ---------------------------------------------------------------------------
 
+# 判定单篇修复建议主要来自哪个数据源，用于生成字段级溯源。
 def _provenance_source(r: Dict[str, Any]) -> str:
     """Which source produced this fix (for meta_provenance: a compact
     'field:source; field:source' string shown per record)."""
@@ -1809,6 +1830,7 @@ def _provenance_source(r: Dict[str, Any]) -> str:
     return "registry"
 
 
+# 将达到置信度阈值的修复建议写回父块存储。
 def apply_fixes(results: List[Dict[str, Any]], parent_dir: Path,
                 backup_dir: Path, min_confidence: str = "medium") -> Dict[str, int]:
     """Write suggested_fix back to parent_store/*.json (with backup).
@@ -1823,6 +1845,7 @@ def apply_fixes(results: List[Dict[str, Any]], parent_dir: Path,
     """
     conf_rank = {"high": 3, "medium": 2, "low": 1, "none": 0}
     min_rank = conf_rank.get(min_confidence, 2)
+    # 创建备份目录并统计应用、跳过与错误数量。
     backup_dir.mkdir(parents=True, exist_ok=True)
     applied = 0
     skipped = 0
@@ -1897,9 +1920,11 @@ def apply_fixes(results: List[Dict[str, Any]], parent_dir: Path,
 
 
 # ---------------------------------------------------------------------------
+# 断点续跑：读取上一次审计日志中已通过的文献列表。
 # Resume — skip already-audited files
 # ---------------------------------------------------------------------------
 
+# 读取最近一次审计日志，返回已通过的文献文件名集合。
 def load_audited_files(data_dir: Path) -> set:
     """Return filenames that PASSED in the most recent run's log.
 
@@ -1924,6 +1949,7 @@ def load_audited_files(data_dir: Path) -> set:
 # Main
 # ---------------------------------------------------------------------------
 
+# 主流程：解析参数、初始化数据源与客户端、逐篇审计、输出报告并按需写回修复。
 def main():
     ap = argparse.ArgumentParser(
         description="Audit paper metadata in parent_store and fetch genuine info for failures.",
@@ -1969,6 +1995,7 @@ def main():
     if args.limit and args.sample:
         ap.error("--limit and --sample are mutually exclusive")
 
+    # 根据参数决定启用哪些元数据来源（离线模式下仍可使用本地 Zotero）。
     # Defaults. --offline disables the external APIs only; the LOCAL Zotero
     # client stays enabled (it makes no network call outside this machine).
     use_crossref = not args.offline and not args.no_crossref
@@ -1976,6 +2003,7 @@ def main():
     use_openalex = not args.offline and not args.no_openalex
     use_zotero = not args.no_zotero
 
+    # 读取并解析 BibTeX 索引，构建 DOI 与题名查询结构。
     # Load .bib
     if not args.bib.exists():
         log.error("bib file not found: %s", args.bib)
@@ -1988,6 +2016,7 @@ def main():
     bib_index = BibIndex(bib_entries)
     log.info("  %d entries, %d with DOI", len(bib_entries), len(bib_index.doi_index))
 
+    # 初始化外部元数据客户端与审计器、报告器。
     # Init clients
     crossref = CrossrefClient(args.crossref_mailto, enabled=use_crossref)
     pubmed = PubmedClient(args.pubmed_api_key, enabled=use_pubmed)
@@ -1999,6 +2028,7 @@ def main():
     auditor = Auditor(bib_index, crossref, pubmed, openalex, zotero)
     reporter = Reporter(args.out_dir, args.data_dir, DATE_TAG)
 
+    # 枚举待审计的父块文件，并应用数量、抽样或续跑过滤。
     # Enumerate files
     files = sorted(args.parent_dir.glob("*.json"))
     if args.limit:
@@ -2021,6 +2051,7 @@ def main():
     log.info("auditing %d files (mode=%s)...", len(files),
              "apply" if args.apply else "dry-run")
 
+    # 批量预取 DOI 校验结果，减少逐篇网络请求。
     # -- Batched DOI pre-fetch --
     # One filter query verifies ~20 claimed DOIs at once, so the per-file
     # verify_doi() in the audit loop usually hits the cache instead of making
@@ -2066,6 +2097,7 @@ def main():
         results.append(r)
     elapsed = time.time() - t0
 
+    # 统计各数据源调用次数与错误数。
     # Source usage stats
     source_usage = {
         "crossref": {"calls": crossref.calls, "errors": crossref.errors,
@@ -2079,6 +2111,7 @@ def main():
         "bib": {"entries": len(bib_entries), "with_doi": len(bib_index.doi_index)},
     }
 
+    # 写出 CSV、JSON 与 Markdown 审计报告。
     # Write reports
     reporter.write_csv(results)
     reporter.write_log(results)
@@ -2092,6 +2125,7 @@ def main():
         p.write_text("\n".join(reindex) + "\n", encoding="utf-8")
         log.info("%d files need REINDEX (content swap): %s", len(reindex), p)
 
+    # 如指定 --apply，则将修复建议写回父块存储并记录应用日志。
     # Apply (if requested)
     apply_summary = None
     if args.apply:
@@ -2114,6 +2148,7 @@ def main():
             json.dumps(apply_log, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
+    # 在终端打印审计结果汇总。
     # Print summary
     n_total = len(results)
     n_pass = sum(1 for r in results if r["status"] == "pass")
